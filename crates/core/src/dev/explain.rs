@@ -207,7 +207,7 @@ fn measure_allocated(path: &Path, is_symlink: bool) -> Option<u64> {
     if is_symlink {
         return Some(0);
     }
-    sizing::measure_reclaimable(path, &|| false).map(|(alloc, _)| alloc)
+    sizing::measure_allocated(path, &|| false)
 }
 
 fn explain_claude_temp_session(
@@ -1712,7 +1712,7 @@ fn sum_path_sizes(paths: &[PathBuf]) -> u64 {
         kept.push((key, p));
     }
     kept.into_iter()
-        .filter_map(|(_, p)| sizing::measure_reclaimable(p, &|| false).map(|(alloc, _)| alloc))
+        .filter_map(|(_, p)| sizing::measure_allocated(p, &|| false))
         .fold(0u64, u64::saturating_add)
 }
 

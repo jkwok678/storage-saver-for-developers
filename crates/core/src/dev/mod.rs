@@ -175,15 +175,19 @@ pub(crate) fn scan_developer_with(
         let Some(path_str) = item.path.as_deref() else {
             return;
         };
-        let Some((allocated_bytes, measured_reclaimable)) =
-            sizing::measure_reclaimable(Path::new(path_str), &cancelled)
-        else {
-            return;
-        };
-        let reclaimable = if item.safety.selectable() {
-            measured_reclaimable
+        let (allocated_bytes, reclaimable) = if item.safety.selectable() {
+            let Some((allocated_bytes, reclaimable)) =
+                sizing::measure_reclaimable(Path::new(path_str), &cancelled)
+            else {
+                return;
+            };
+            (allocated_bytes, reclaimable)
         } else {
-            ReclaimableSize::NotApplicable
+            let Some(allocated_bytes) = sizing::measure_allocated(Path::new(path_str), &cancelled)
+            else {
+                return;
+            };
+            (allocated_bytes, ReclaimableSize::NotApplicable)
         };
         item.allocated_bytes = Some(allocated_bytes);
         item.reclaimable = reclaimable;
