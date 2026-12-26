@@ -42,11 +42,28 @@ pub fn measure_reclaimable(
     platform_impl::measure_reclaimable_impl(path, &meta, file_type.is_file(), cancelled)
 }
 
+/// Measure only allocated bytes for `path` without following symlinks.
+///
+/// Skips per-file private-size lookups (such as macOS `ATTR_CMNEXT_PRIVATESIZE`)
+/// when reclaimable space is not applicable or not needed. Returns `None` if
+/// `cancelled()` fires or `path` cannot be inspected.
+pub fn measure_allocated(path: &Path, cancelled: &(dyn Fn() -> bool + Sync)) -> Option<u64> {
+    if cancelled() {
+        return None;
+    }
+    let meta = fs::symlink_metadata(path).ok()?;
+    let file_type = meta.file_type();
+    if file_type.is_symlink() || !(file_type.is_file() || file_type.is_dir()) {
+        return Some(0);
+    }
+    platform_impl::measure_allocated_impl(path, &meta, file_type.is_file(), cancelled)
+}
+
 #[cfg(target_os = "macos")]
 mod platform_impl {
     use std::cell::RefCell;
-    use std::collections::HashMap;
     use std::collections::hash_map::Entry;
+    use std::collections::{HashMap, HashSet};
     use std::ffi::{CString, OsStr};
     use std::fs;
     use std::io::{self, ErrorKind};
@@ -388,51 +405,65 @@ mod platform_impl {
         priv_bytes: u64,
     }
 
-    struct LinkTable {
-        shards: [Mutex<HashMap<(u64, u64), HardlinkRecord>>; LINK_SHARDS],
+    enum LinkTable {
+        Allocated([Mutex<HashSet<(u64, u64)>>; LINK_SHARDS]),
+        Reclaimable([Mutex<HashMap<(u64, u64), HardlinkRecord>>; LINK_SHARDS]),
     }
 
     impl LinkTable {
-        fn new() -> Self {
-            Self {
-                shards: std::array::from_fn(|_| Mutex::new(HashMap::new())),
+        fn new(need_reclaimable: bool) -> Self {
+            if need_reclaimable {
+                Self::Reclaimable(std::array::from_fn(|_| Mutex::new(HashMap::new())))
+            } else {
+                Self::Allocated(std::array::from_fn(|_| Mutex::new(HashSet::new())))
             }
         }
 
         /// Record a hardlinked file and return the allocated bytes to count (only on first visit).
         fn record(&self, key: (u64, u64), links: u32, alloc: u64, priv_bytes: u64) -> u64 {
             let shard = (key.1 as usize) & (LINK_SHARDS - 1);
-            let mut map = self.shards[shard]
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            match map.entry(key) {
-                Entry::Vacant(slot) => {
-                    slot.insert(HardlinkRecord {
-                        expected_links: links,
-                        seen_count: 1,
-                        priv_bytes,
-                    });
-                    alloc
+            match self {
+                Self::Allocated(shards) => {
+                    let mut set = shards[shard].lock().unwrap_or_else(PoisonError::into_inner);
+                    if set.insert(key) { alloc } else { 0 }
                 }
-                Entry::Occupied(mut slot) => {
-                    let record = slot.get_mut();
-                    record.seen_count = record.seen_count.saturating_add(1);
-                    0
+                Self::Reclaimable(shards) => {
+                    let mut map = shards[shard].lock().unwrap_or_else(PoisonError::into_inner);
+                    match map.entry(key) {
+                        Entry::Vacant(slot) => {
+                            slot.insert(HardlinkRecord {
+                                expected_links: links,
+                                seen_count: 1,
+                                priv_bytes,
+                            });
+                            alloc
+                        }
+                        Entry::Occupied(mut slot) => {
+                            let record = slot.get_mut();
+                            record.seen_count = record.seen_count.saturating_add(1);
+                            0
+                        }
+                    }
                 }
             }
         }
 
         fn reclaimable_hardlinks(self) -> u64 {
-            let mut total = 0u64;
-            for shard in self.shards {
-                let map = shard.into_inner().unwrap_or_else(PoisonError::into_inner);
-                for record in map.into_values() {
-                    if record.seen_count >= record.expected_links {
-                        total = total.saturating_add(record.priv_bytes);
+            match self {
+                Self::Allocated(_) => 0,
+                Self::Reclaimable(shards) => {
+                    let mut total = 0u64;
+                    for shard in shards {
+                        let map = shard.into_inner().unwrap_or_else(PoisonError::into_inner);
+                        for record in map.into_values() {
+                            if record.seen_count >= record.expected_links {
+                                total = total.saturating_add(record.priv_bytes);
+                            }
+                        }
                     }
+                    total
                 }
             }
-            total
         }
     }
 
@@ -448,6 +479,7 @@ mod platform_impl {
         total_alloc: AtomicU64,
         total_reclaim: AtomicU64,
         links: LinkTable,
+        need_reclaimable: bool,
         priv_supported: AtomicBool,
         stopped: AtomicBool,
         cancelled: &'a (dyn Fn() -> bool + Sync),
@@ -490,18 +522,24 @@ mod platform_impl {
                 alloc,
                 priv_bytes,
             } => {
-                let priv_bytes = match priv_bytes {
-                    Some(p) => p,
-                    None => {
-                        if use_extended {
-                            shared.priv_supported.store(false, Ordering::Relaxed);
+                let priv_bytes = if shared.need_reclaimable {
+                    match priv_bytes {
+                        Some(p) => p,
+                        None => {
+                            if use_extended {
+                                shared.priv_supported.store(false, Ordering::Relaxed);
+                            }
+                            alloc
                         }
-                        alloc
                     }
+                } else {
+                    0
                 };
                 if links <= 1 {
                     batch.alloc = batch.alloc.saturating_add(alloc);
-                    batch.reclaim = batch.reclaim.saturating_add(priv_bytes);
+                    if shared.need_reclaimable {
+                        batch.reclaim = batch.reclaim.saturating_add(priv_bytes);
+                    }
                 } else if has_id {
                     batch
                         .links
@@ -520,7 +558,8 @@ mod platform_impl {
             if shared.is_cancelled() {
                 return;
             }
-            let use_extended = shared.priv_supported.load(Ordering::Relaxed);
+            let use_extended =
+                shared.need_reclaimable && shared.priv_supported.load(Ordering::Relaxed);
             let (mut batch, result) = read_dir_batch(&dir, use_extended, shared);
             if let Err(err) = result
                 && use_extended
@@ -543,7 +582,9 @@ mod platform_impl {
                     local_alloc.saturating_add(shared.links.record(key, links, alloc, priv_bytes));
             }
             atomic_saturating_add(&shared.total_alloc, local_alloc);
-            atomic_saturating_add(&shared.total_reclaim, batch.reclaim);
+            if shared.need_reclaimable {
+                atomic_saturating_add(&shared.total_reclaim, batch.reclaim);
+            }
 
             let mut dirs = batch.dirs.into_iter();
             let Some(first) = dirs.next() else {
@@ -556,20 +597,17 @@ mod platform_impl {
         }
     }
 
-    pub(super) fn measure_reclaimable_impl(
+    fn walk_dir(
         path: &Path,
-        meta: &fs::Metadata,
-        is_file: bool,
+        need_reclaimable: bool,
         cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> Option<(u64, ReclaimableSize)> {
-        if is_file {
-            return Some(single_file_reclaimable(path, meta));
-        }
+    ) -> Option<(u64, u64, bool)> {
         let shared = SharedWalk {
             total_alloc: AtomicU64::new(0),
             total_reclaim: AtomicU64::new(0),
-            links: LinkTable::new(),
-            priv_supported: AtomicBool::new(true),
+            links: LinkTable::new(need_reclaimable),
+            need_reclaimable,
+            priv_supported: AtomicBool::new(need_reclaimable),
             stopped: AtomicBool::new(false),
             cancelled,
         };
@@ -586,6 +624,19 @@ mod platform_impl {
             .into_inner()
             .saturating_add(shared.links.reclaimable_hardlinks());
         let priv_supported = shared.priv_supported.into_inner();
+        Some((total_alloc, total_reclaim, priv_supported))
+    }
+
+    pub(super) fn measure_reclaimable_impl(
+        path: &Path,
+        meta: &fs::Metadata,
+        is_file: bool,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Option<(u64, ReclaimableSize)> {
+        if is_file {
+            return Some(single_file_reclaimable(path, meta));
+        }
+        let (total_alloc, total_reclaim, priv_supported) = walk_dir(path, true, cancelled)?;
         Some((
             total_alloc,
             if priv_supported {
@@ -594,6 +645,19 @@ mod platform_impl {
                 ReclaimableSize::UpTo(total_reclaim)
             },
         ))
+    }
+
+    pub(super) fn measure_allocated_impl(
+        path: &Path,
+        meta: &fs::Metadata,
+        is_file: bool,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Option<u64> {
+        if is_file {
+            return Some(platform::allocated_bytes(path, meta));
+        }
+        let (total_alloc, _, _) = walk_dir(path, false, cancelled)?;
+        Some(total_alloc)
     }
 }
 
@@ -686,7 +750,7 @@ mod platform_impl {
         }
     }
 
-    fn measure_allocated_inner(
+    pub(super) fn measure_allocated_impl(
         path: &Path,
         meta: &fs::Metadata,
         is_file: bool,
@@ -718,7 +782,7 @@ mod platform_impl {
         is_file: bool,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Option<(u64, ReclaimableSize)> {
-        measure_allocated_inner(path, meta, is_file, cancelled)
+        measure_allocated_impl(path, meta, is_file, cancelled)
             .map(|alloc| (alloc, ReclaimableSize::UpTo(alloc)))
     }
 }
@@ -745,6 +809,8 @@ mod tests {
         let missing = Path::new("/this/path/should/not/exist/storage-saver-sizing");
         assert_eq!(measure_reclaimable(missing, &|| false), None);
         assert_eq!(measure_reclaimable(missing, &|| true), None);
+        assert_eq!(measure_allocated(missing, &|| false), None);
+        assert_eq!(measure_allocated(missing, &|| true), None);
     }
 
     #[cfg(unix)]
@@ -762,6 +828,7 @@ mod tests {
             measure_reclaimable(&link, &|| false),
             Some((0, ReclaimableSize::AtLeast(0)))
         );
+        assert_eq!(measure_allocated(&link, &|| false), Some(0));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -779,6 +846,10 @@ mod tests {
         let cancel_after_two = || checks.fetch_add(1, Ordering::Relaxed) >= 2;
         assert_eq!(measure_reclaimable(&dir, &cancel_after_two), None);
 
+        let checks = AtomicUsize::new(0);
+        let cancel_after_two = || checks.fetch_add(1, Ordering::Relaxed) >= 2;
+        assert_eq!(measure_allocated(&dir, &cancel_after_two), None);
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -795,6 +866,7 @@ mod tests {
         let (alloc, rec) = measure_reclaimable(&unique, &|| false).unwrap();
         assert!(alloc >= 64 * 1024);
         assert!(matches!(rec, ReclaimableSize::AtLeast(n) if n >= 64 * 1024));
+        assert_eq!(measure_allocated(&unique, &|| false), Some(alloc));
 
         // Hardlink entirely inside `inside`: counted once in alloc and once in reclaim.
         let hl_a = inside.join("hl_a.bin");
@@ -809,6 +881,7 @@ mod tests {
         fs::hard_link(&ext_a, &ext_b).unwrap();
 
         let (dir_alloc, dir_rec) = measure_reclaimable(&inside, &|| false).unwrap();
+        assert_eq!(measure_allocated(&inside, &|| false), Some(dir_alloc));
         let single_alloc = measure_reclaimable(&unique, &|| false).unwrap().0;
         assert!(dir_alloc >= single_alloc * 3);
         let rec_bytes = dir_rec.conservative_bytes().unwrap();
@@ -825,7 +898,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn hardlinks_across_subdirectories_account_correctly() {
+    fn hardlinks_across_subdirectories_match_between_reclaimable_and_allocated() {
         let dir = make_test_dir("hl-parallel");
         let inside = dir.join("inside");
         let subdirs: Vec<PathBuf> = (0..16)
@@ -864,8 +937,10 @@ mod tests {
         // Expected: 4 unique + 1 pair + 1 triple + 1 escaping = 7 * unit allocated;
         // 4 unique + 1 pair + 1 triple = 6 * unit reclaimable.
         let (dir_alloc, dir_rec) = measure_reclaimable(&inside, &|| false).unwrap();
+        let alloc_only = measure_allocated(&inside, &|| false).unwrap();
 
         assert_eq!(dir_alloc, unit * 7);
+        assert_eq!(alloc_only, dir_alloc);
         assert_eq!(dir_rec, ReclaimableSize::AtLeast(unit * 6));
 
         let _ = fs::remove_dir_all(&dir);
@@ -935,9 +1010,11 @@ mod tests {
 
         let unit = measure_reclaimable(&unique, &|| false).unwrap().0;
         let (dir_alloc, dir_rec) = measure_reclaimable(&inside, &|| false).unwrap();
+        let alloc_only = measure_allocated(&inside, &|| false).unwrap();
 
         // 5 single clones + 1 deduplicated hardlinked clone + 1 unique = 7 * unit allocated.
         assert_eq!(dir_alloc, unit * 7);
+        assert_eq!(alloc_only, dir_alloc);
         // Only the unique file is reclaimable.
         assert_eq!(dir_rec, ReclaimableSize::AtLeast(unit));
 
