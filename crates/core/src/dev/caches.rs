@@ -35,24 +35,14 @@ pub(crate) struct CacheOverrides {
     pub(crate) gradle_user_home: Option<PathBuf>,
     pub(crate) gomodcache: Option<PathBuf>,
     pub(crate) gopath: Option<PathBuf>,
-    // Consumed by `detect_caches_with` in Phase 1.2.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) gocache: Option<PathBuf>,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) yarn_cache_folder: Option<PathBuf>,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) rustup_home: Option<PathBuf>,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) sccache_dir: Option<PathBuf>,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) nuget_packages: Option<PathBuf>,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) pre_commit_home: Option<PathBuf>,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) deno_dir: Option<PathBuf>,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) playwright_browsers_path: Option<PathBuf>,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) cypress_cache_folder: Option<PathBuf>,
 }
 
@@ -119,6 +109,25 @@ pub(crate) fn detect_caches_with(env: &DevEnv, overrides: &CacheOverrides) -> Ve
                 subtitle: "Old installers",
                 explanation: "Let Homebrew decide which downloaded bottles and casks are out of date.",
                 command: Some("brew cleanup"),
+            },
+            &mut seen,
+            &mut items,
+        );
+
+        let conda_candidates = [
+            home.join(".conda").join("pkgs"),
+            home.join("miniconda3").join("pkgs"),
+            home.join("anaconda3").join("pkgs"),
+            home.join("miniforge3").join("pkgs"),
+            home.join("mambaforge").join("pkgs"),
+        ];
+        emit_candidates(
+            &conda_candidates,
+            CacheMeta {
+                title: "Conda package cache",
+                subtitle: "Shared across environments",
+                explanation: "Hard-linked into Conda and Mamba environments. Let Conda remove unused package tarballs and caches.",
+                command: Some("conda clean --all"),
             },
             &mut seen,
             &mut items,
@@ -314,6 +323,360 @@ pub(crate) fn detect_caches_with(env: &DevEnv, overrides: &CacheOverrides) -> Ve
         &mut items,
     );
 
+    let mut go_build_candidates = Vec::new();
+    if let Some(gocache) = &overrides.gocache
+        && looks_like_go_build_cache(gocache)
+    {
+        go_build_candidates.push(gocache.clone());
+    }
+    if let Some(home) = &env.home {
+        go_build_candidates.push(home.join("Library").join("Caches").join("go-build"));
+    }
+    if let Some(xdg_cache) = &env.xdg_cache_home {
+        go_build_candidates.push(xdg_cache.join("go-build"));
+    }
+    if let Some(local_app_data) = &env.local_app_data {
+        go_build_candidates.push(local_app_data.join("go-build"));
+    }
+    emit_candidates(
+        &go_build_candidates,
+        CacheMeta {
+            title: "Go build cache",
+            subtitle: "Rebuilt automatically when needed",
+            explanation: "Cached build artifacts from the Go compiler. Go rebuilds them automatically when needed.",
+            command: None,
+        },
+        &mut seen,
+        &mut items,
+    );
+
+    let mut yarn_candidates = Vec::new();
+    if let Some(yarn_cache) = &overrides.yarn_cache_folder
+        && looks_like_yarn_cache(yarn_cache)
+    {
+        yarn_candidates.push(yarn_cache.clone());
+    }
+    if let Some(home) = &env.home {
+        yarn_candidates.push(home.join("Library").join("Caches").join("Yarn"));
+    }
+    if let Some(xdg_cache) = &env.xdg_cache_home {
+        yarn_candidates.push(xdg_cache.join("yarn"));
+    }
+    if let Some(local_app_data) = &env.local_app_data {
+        yarn_candidates.push(local_app_data.join("Yarn").join("Cache"));
+    }
+    emit_candidates(
+        &yarn_candidates,
+        CacheMeta {
+            title: "Yarn cache",
+            subtitle: "Downloaded again when needed",
+            explanation: "Cached packages downloaded by Yarn. Yarn fetches them again when needed.",
+            command: None,
+        },
+        &mut seen,
+        &mut items,
+    );
+
+    if let Some(home) = &env.home {
+        emit_candidates(
+            &[home.join(".yarn").join("berry").join("cache")],
+            CacheMeta {
+                title: "Yarn Berry cache",
+                subtitle: "Downloaded again when needed",
+                explanation: "Global Yarn Berry package cache. Yarn downloads packages again when needed.",
+                command: None,
+            },
+            &mut seen,
+            &mut items,
+        );
+    }
+
+    let mut cargo_git_candidates = Vec::new();
+    if let Some(cargo_home) = &overrides.cargo_home {
+        cargo_git_candidates.push(cargo_home.join("git"));
+    }
+    if let Some(home) = &env.home {
+        cargo_git_candidates.push(home.join(".cargo").join("git"));
+    }
+    emit_candidates(
+        &cargo_git_candidates,
+        CacheMeta {
+            title: "Cargo git cache",
+            subtitle: "Downloaded again when needed",
+            explanation: "Cached Git repositories and checkouts for Cargo dependencies. Cargo fetches them again when needed.",
+            command: None,
+        },
+        &mut seen,
+        &mut items,
+    );
+
+    let mut rustup_download_candidates = Vec::new();
+    if let Some(rustup_home) = &overrides.rustup_home
+        && let Some(downloads) = rustup_downloads_dir(rustup_home)
+    {
+        rustup_download_candidates.push(downloads);
+    }
+    if let Some(home) = &env.home {
+        rustup_download_candidates.push(home.join(".rustup").join("downloads"));
+    }
+    emit_candidates(
+        &rustup_download_candidates,
+        CacheMeta {
+            title: "Rustup downloads",
+            subtitle: "Downloaded toolchain archives",
+            explanation: "Cached Rust toolchain download archives. Installed toolchains are kept untouched.",
+            command: None,
+        },
+        &mut seen,
+        &mut items,
+    );
+
+    let mut sccache_candidates = Vec::new();
+    if let Some(sccache_dir) = &overrides.sccache_dir
+        && looks_like_sccache_dir(sccache_dir)
+    {
+        sccache_candidates.push(sccache_dir.clone());
+    }
+    if let Some(home) = &env.home {
+        sccache_candidates.push(home.join("Library").join("Caches").join("Mozilla.sccache"));
+    }
+    if let Some(xdg_cache) = &env.xdg_cache_home {
+        sccache_candidates.push(xdg_cache.join("sccache"));
+    }
+    if let Some(local_app_data) = &env.local_app_data {
+        sccache_candidates.push(local_app_data.join("Mozilla").join("sccache"));
+    }
+    emit_candidates(
+        &sccache_candidates,
+        CacheMeta {
+            title: "sccache",
+            subtitle: "Rebuilt automatically when needed",
+            explanation: "Shared compilation cache from sccache. Future builds repopulate it automatically.",
+            command: None,
+        },
+        &mut seen,
+        &mut items,
+    );
+
+    if let Some(home) = &env.home {
+        emit_candidates(
+            &[home.join(".m2").join("repository")],
+            CacheMeta {
+                title: "Maven repository",
+                subtitle: "Downloaded again when needed",
+                explanation: "Local Maven artifact cache. Maven downloads dependencies again on the next build.",
+                command: None,
+            },
+            &mut seen,
+            &mut items,
+        );
+    }
+
+    let mut nuget_candidates = Vec::new();
+    if let Some(nuget_packages) = &overrides.nuget_packages
+        && looks_like_nuget_packages(nuget_packages)
+    {
+        nuget_candidates.push(nuget_packages.clone());
+    }
+    if let Some(home) = &env.home {
+        nuget_candidates.push(home.join(".nuget").join("packages"));
+    }
+    emit_candidates(
+        &nuget_candidates,
+        CacheMeta {
+            title: "NuGet packages",
+            subtitle: "Downloaded again when needed",
+            explanation: "Global NuGet package cache. .NET restores packages again on the next build.",
+            command: None,
+        },
+        &mut seen,
+        &mut items,
+    );
+
+    let mut poetry_candidates = Vec::new();
+    if let Some(home) = &env.home {
+        poetry_candidates.push(home.join("Library").join("Caches").join("pypoetry"));
+    }
+    if let Some(xdg_cache) = &env.xdg_cache_home {
+        poetry_candidates.push(xdg_cache.join("pypoetry"));
+    }
+    if let Some(local_app_data) = &env.local_app_data {
+        poetry_candidates.push(local_app_data.join("pypoetry").join("Cache"));
+    }
+    emit_candidates(
+        &poetry_candidates,
+        CacheMeta {
+            title: "Poetry cache",
+            subtitle: "Downloaded again when needed",
+            explanation: "Cached Python packages and wheels downloaded by Poetry. They are downloaded again when needed.",
+            command: None,
+        },
+        &mut seen,
+        &mut items,
+    );
+
+    let mut pre_commit_candidates = Vec::new();
+    if let Some(pre_commit_home) = &overrides.pre_commit_home
+        && looks_like_pre_commit_home(pre_commit_home)
+    {
+        pre_commit_candidates.push(pre_commit_home.clone());
+    }
+    if let Some(home) = &env.home {
+        pre_commit_candidates.push(home.join(".cache").join("pre-commit"));
+    }
+    if let Some(xdg_cache) = &env.xdg_cache_home {
+        pre_commit_candidates.push(xdg_cache.join("pre-commit"));
+    }
+    if let Some(local_app_data) = &env.local_app_data {
+        pre_commit_candidates.push(local_app_data.join("pre-commit"));
+    }
+    emit_candidates(
+        &pre_commit_candidates,
+        CacheMeta {
+            title: "pre-commit cache",
+            subtitle: "Rebuilt automatically when needed",
+            explanation: "Cached Git hook environments created by pre-commit. They are recreated on the next commit.",
+            command: None,
+        },
+        &mut seen,
+        &mut items,
+    );
+
+    let mut deno_candidates = Vec::new();
+    if let Some(deno_dir) = &overrides.deno_dir
+        && looks_like_deno_dir(deno_dir)
+    {
+        deno_candidates.push(deno_dir.clone());
+    }
+    if let Some(home) = &env.home {
+        deno_candidates.push(home.join("Library").join("Caches").join("deno"));
+    }
+    if let Some(xdg_cache) = &env.xdg_cache_home {
+        deno_candidates.push(xdg_cache.join("deno"));
+    }
+    if let Some(local_app_data) = &env.local_app_data {
+        deno_candidates.push(local_app_data.join("deno"));
+    }
+    emit_candidates(
+        &deno_candidates,
+        CacheMeta {
+            title: "Deno cache",
+            subtitle: "Downloaded again when needed",
+            explanation: "Cached remote modules, npm packages, and compiled code from Deno. Deno fetches them again when needed.",
+            command: None,
+        },
+        &mut seen,
+        &mut items,
+    );
+
+    let mut playwright_candidates = Vec::new();
+    if let Some(playwright_dir) = &overrides.playwright_browsers_path
+        && looks_like_playwright_browsers(playwright_dir)
+    {
+        playwright_candidates.push(playwright_dir.clone());
+    }
+    if let Some(home) = &env.home {
+        playwright_candidates.push(home.join("Library").join("Caches").join("ms-playwright"));
+    }
+    if let Some(xdg_cache) = &env.xdg_cache_home {
+        playwright_candidates.push(xdg_cache.join("ms-playwright"));
+    }
+    if let Some(local_app_data) = &env.local_app_data {
+        playwright_candidates.push(local_app_data.join("ms-playwright"));
+    }
+    emit_candidates(
+        &playwright_candidates,
+        CacheMeta {
+            title: "Playwright browsers",
+            subtitle: "Downloaded browser binaries",
+            explanation: "Cached Chromium, Firefox, and WebKit binaries for Playwright. Reinstall anytime with `npx playwright install`.",
+            command: None,
+        },
+        &mut seen,
+        &mut items,
+    );
+
+    let mut cypress_roots = Vec::new();
+    if let Some(cypress_dir) = &overrides.cypress_cache_folder
+        && looks_like_cypress_cache(cypress_dir)
+    {
+        cypress_roots.push(cypress_dir.clone());
+    }
+    if let Some(home) = &env.home {
+        cypress_roots.push(home.join("Library").join("Caches").join("Cypress"));
+    }
+    if let Some(xdg_cache) = &env.xdg_cache_home {
+        cypress_roots.push(xdg_cache.join("Cypress"));
+    }
+    if let Some(local_app_data) = &env.local_app_data {
+        cypress_roots.push(local_app_data.join("Cypress").join("Cache"));
+    }
+    emit_cypress_versions(&cypress_roots, &mut seen, &mut items);
+
+    let mut puppeteer_candidates = Vec::new();
+    if let Some(home) = &env.home {
+        puppeteer_candidates.push(home.join(".cache").join("puppeteer"));
+    }
+    if let Some(xdg_cache) = &env.xdg_cache_home {
+        puppeteer_candidates.push(xdg_cache.join("puppeteer"));
+    }
+    emit_candidates(
+        &puppeteer_candidates,
+        CacheMeta {
+            title: "Puppeteer cache",
+            subtitle: "Downloaded browser binaries",
+            explanation: "Cached browser binaries downloaded by Puppeteer. They are downloaded again when needed.",
+            command: None,
+        },
+        &mut seen,
+        &mut items,
+    );
+
+    let mut electron_candidates = Vec::new();
+    if let Some(home) = &env.home {
+        electron_candidates.push(home.join("Library").join("Caches").join("electron"));
+    }
+    if let Some(xdg_cache) = &env.xdg_cache_home {
+        electron_candidates.push(xdg_cache.join("electron"));
+    }
+    if let Some(local_app_data) = &env.local_app_data {
+        electron_candidates.push(local_app_data.join("electron").join("Cache"));
+    }
+    emit_candidates(
+        &electron_candidates,
+        CacheMeta {
+            title: "Electron cache",
+            subtitle: "Downloaded Electron binaries",
+            explanation: "Cached Electron runtime archives. They are downloaded again when needed.",
+            command: None,
+        },
+        &mut seen,
+        &mut items,
+    );
+
+    let mut electron_builder_candidates = Vec::new();
+    if let Some(home) = &env.home {
+        electron_builder_candidates
+            .push(home.join("Library").join("Caches").join("electron-builder"));
+    }
+    if let Some(xdg_cache) = &env.xdg_cache_home {
+        electron_builder_candidates.push(xdg_cache.join("electron-builder"));
+    }
+    if let Some(local_app_data) = &env.local_app_data {
+        electron_builder_candidates.push(local_app_data.join("electron-builder").join("Cache"));
+    }
+    emit_candidates(
+        &electron_builder_candidates,
+        CacheMeta {
+            title: "electron-builder cache",
+            subtitle: "Downloaded packaging tools",
+            explanation: "Cached code-signing and packaging binaries downloaded by electron-builder. They are downloaded again when needed.",
+            command: None,
+        },
+        &mut seen,
+        &mut items,
+    );
+
     items
 }
 
@@ -347,7 +710,6 @@ fn looks_like_uv_cache(dir: &Path) -> bool {
 
 /// Go's build cache writes a `README` mentioning the Go build system, a `trim.txt`
 /// timestamp, and 2-hex-digit shard folders (`00`..`ff`) containing `<hex>-a`/`<hex>-d` files.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn looks_like_go_build_cache(dir: &Path) -> bool {
     if !is_real_dir(dir) {
         return false;
@@ -394,7 +756,6 @@ pub(super) fn looks_like_go_build_cache(dir: &Path) -> bool {
 
 /// Yarn v1 stores versioned buckets (`v6/.tmp` or `v6/npm-*`) and Yarn Berry stores
 /// locator archives (`*-npm-*.zip`, `*-patch-*.zip`, `*-builtin-*.zip`).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn looks_like_yarn_cache(dir: &Path) -> bool {
     if !is_real_dir(dir) {
         return false;
@@ -449,7 +810,6 @@ pub(super) fn looks_like_yarn_cache(dir: &Path) -> bool {
 
 /// Only resolve `$RUSTUP_HOME/downloads` when the parent actually looks like a rustup home
 /// (`settings.toml` or `toolchains`), so `RUSTUP_HOME=~` can never match `~/Downloads`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn rustup_downloads_dir(rustup_home: &Path) -> Option<PathBuf> {
     if !is_real_dir(rustup_home) {
         return None;
@@ -464,7 +824,6 @@ pub(super) fn rustup_downloads_dir(rustup_home: &Path) -> Option<PathBuf> {
 }
 
 /// sccache shards local disk entries two hex nibbles deep (`<0..f>/<0..f>/<key>`).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn looks_like_sccache_dir(dir: &Path) -> bool {
     if !is_real_dir(dir) {
         return false;
@@ -499,7 +858,6 @@ pub(super) fn looks_like_sccache_dir(dir: &Path) -> bool {
 }
 
 /// NuGet global-packages folders store `<pkg>/<version>/<pkg>.<version>.nupkg` (and `.nuspec`/`.nupkg.metadata`).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn looks_like_nuget_packages(dir: &Path) -> bool {
     if !is_real_dir(dir) {
         return false;
@@ -548,7 +906,6 @@ pub(super) fn looks_like_nuget_packages(dir: &Path) -> bool {
 }
 
 /// pre-commit creates `db.db` alongside a `README` mentioning `pre-commit` and `repo*` folders.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn looks_like_pre_commit_home(dir: &Path) -> bool {
     if !is_real_dir(dir) {
         return false;
@@ -575,7 +932,6 @@ pub(super) fn looks_like_pre_commit_home(dir: &Path) -> bool {
 
 /// Deno stores module caches under `deps/https`, `deps/http`, `npm/registry.npmjs.org`,
 /// `registries`, and `*_cache_v*` SQLite cache files.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn looks_like_deno_dir(dir: &Path) -> bool {
     if !is_real_dir(dir) {
         return false;
@@ -601,7 +957,6 @@ pub(super) fn looks_like_deno_dir(dir: &Path) -> bool {
 }
 
 /// Playwright stores browser revisions as `<browser>-<revision>` directories (e.g. `chromium-1148`).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn looks_like_playwright_browsers(dir: &Path) -> bool {
     if !is_real_dir(dir) {
         return false;
@@ -624,7 +979,6 @@ pub(super) fn looks_like_playwright_browsers(dir: &Path) -> bool {
 }
 
 /// Cypress stores versioned directories (`13.6.0/`) containing `Cypress.app`, `Cypress/`, or `binary_state.json`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn looks_like_cypress_cache(dir: &Path) -> bool {
     if !is_real_dir(dir) {
         return false;
@@ -677,6 +1031,99 @@ fn is_go_cache_entry_name(name: &str) -> bool {
     name.strip_suffix("-a")
         .or_else(|| name.strip_suffix("-d"))
         .is_some_and(|hex| hex.len() >= 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn emit_cypress_versions(roots: &[PathBuf], seen: &mut HashSet<PathBuf>, items: &mut Vec<DevItem>) {
+    let mut seen_roots = HashSet::new();
+    for root in roots {
+        if !is_real_dir(root) {
+            continue;
+        }
+        let root_key = canonical_key(root);
+        if !seen_roots.insert(root_key) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(root) else {
+            continue;
+        };
+
+        let mut versions_found: Vec<(PathBuf, String, versions::VersionKey, Option<u64>)> =
+            Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !is_real_dir(&path) {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.is_empty() || name.starts_with('.') {
+                continue;
+            }
+            let Some(key) = versions::parse_version_key(name) else {
+                continue;
+            };
+            if key.nums.len() < 2 {
+                continue;
+            }
+            let mtime = modified_secs(&path).max(modified_secs(&path.join("binary_state.json")));
+            let name = name.to_owned();
+            versions_found.push((path, name, key, mtime));
+        }
+        if versions_found.is_empty() {
+            continue;
+        }
+
+        let max_mtime = versions_found.iter().filter_map(|(_, _, _, m)| *m).max();
+        let max_ver = versions_found.iter().map(|(_, _, k, _)| k).max().cloned();
+
+        versions_found.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.1.cmp(&b.1)));
+        let total = versions_found.len();
+
+        for (path, name, key, mtime) in versions_found {
+            let entry_key = canonical_key(&path);
+            if !seen.insert(entry_key) {
+                continue;
+            }
+
+            // Keep both the newest-by-mtime and highest-by-version entries as Review;
+            // only strictly superseded versions are marked Safe.
+            let superseded = total >= 2
+                && max_mtime.is_some_and(|newest| mtime.is_some_and(|m| m < newest))
+                && max_ver.as_ref().is_some_and(|highest| &key < highest);
+
+            let (safety, subtitle, explanation) = if superseded {
+                (
+                    DevSafety::Safe,
+                    "Old version",
+                    "Older Cypress binary; newest version is kept.",
+                )
+            } else {
+                (
+                    DevSafety::Review,
+                    "Current version",
+                    "Current Cypress binary; re-downloaded automatically if removed.",
+                )
+            };
+
+            let path_str = path.to_string_lossy().into_owned();
+            items.push(DevItem {
+                id: path_str.clone(),
+                group: DevGroup::PackageCaches,
+                kind: DevItemKind::PackageCache,
+                title: format!("Cypress {name}"),
+                subtitle: subtitle.into(),
+                explanation: explanation.into(),
+                path: Some(path_str),
+                safety,
+                command: None,
+                allocated_bytes: scan::stored_size(&path),
+                reclaimable: ReclaimableSize::Measuring,
+                modified: mtime,
+                evidence: None,
+            });
+        }
+    }
 }
 
 struct CacheMeta<'a> {
@@ -1141,5 +1588,281 @@ mod tests {
         assert_eq!(rustup_downloads_dir(&rustup), None);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn set_file_mtime(file: &Path, secs: u64) {
+        fs::File::options()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    #[test]
+    fn detects_phase_1_2_caches_with_dedup_and_local_app_data() {
+        let home = make_temp_dir("phase12-detect");
+        let local_app = home.join("AppData").join("Local");
+
+        let go_build = home.join("Library").join("Caches").join("go-build");
+        let yarn_v1 = home.join("Library").join("Caches").join("Yarn");
+        let yarn_berry = home.join(".yarn").join("berry").join("cache");
+        let cargo_git = home.join(".cargo").join("git");
+        let rustup_dl = home.join(".rustup").join("downloads");
+        let sccache = home.join("Library").join("Caches").join("Mozilla.sccache");
+        let maven = home.join(".m2").join("repository");
+        let nuget = home.join(".nuget").join("packages");
+        let poetry = home.join("Library").join("Caches").join("pypoetry");
+        let conda = home.join("miniconda3").join("pkgs");
+        let pre_commit = home.join(".cache").join("pre-commit");
+        let deno = home.join("Library").join("Caches").join("deno");
+        let playwright = home.join("Library").join("Caches").join("ms-playwright");
+        let cypress_v = home
+            .join("Library")
+            .join("Caches")
+            .join("Cypress")
+            .join("13.6.0");
+        let puppeteer = home.join(".cache").join("puppeteer");
+        let electron = home.join("Library").join("Caches").join("electron");
+        let electron_builder = home.join("Library").join("Caches").join("electron-builder");
+        let win_poetry = local_app.join("pypoetry").join("Cache");
+
+        for dir in [
+            &go_build,
+            &yarn_v1,
+            &yarn_berry,
+            &cargo_git,
+            &rustup_dl,
+            &sccache,
+            &maven,
+            &nuget,
+            &poetry,
+            &conda,
+            &pre_commit,
+            &deno,
+            &playwright,
+            &cypress_v,
+            &puppeteer,
+            &electron,
+            &electron_builder,
+            &win_poetry,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(go_build.join("CACHEDIR.TAG"), b"tag").unwrap();
+        fs::write(yarn_v1.join("CACHEDIR.TAG"), b"tag").unwrap();
+        fs::write(home.join(".rustup").join("settings.toml"), b"").unwrap();
+        fs::write(sccache.join("CACHEDIR.TAG"), b"tag").unwrap();
+        fs::write(nuget.join("CACHEDIR.TAG"), b"tag").unwrap();
+        fs::write(pre_commit.join("CACHEDIR.TAG"), b"tag").unwrap();
+        fs::write(deno.join("CACHEDIR.TAG"), b"tag").unwrap();
+        fs::write(playwright.join("CACHEDIR.TAG"), b"tag").unwrap();
+        fs::write(cypress_v.join("binary_state.json"), b"{}").unwrap();
+
+        let mut env = test_env(home.clone());
+        env.xdg_cache_home = Some(home.join("Library").join("Caches"));
+        env.local_app_data = Some(local_app);
+
+        // Point overrides at the exact same default dirs to verify deduplication.
+        let overrides = CacheOverrides {
+            cargo_home: Some(home.join(".cargo")),
+            gocache: Some(go_build),
+            yarn_cache_folder: Some(yarn_v1),
+            rustup_home: Some(home.join(".rustup")),
+            sccache_dir: Some(sccache),
+            nuget_packages: Some(nuget),
+            pre_commit_home: Some(pre_commit),
+            deno_dir: Some(deno),
+            playwright_browsers_path: Some(playwright),
+            cypress_cache_folder: Some(home.join("Library").join("Caches").join("Cypress")),
+            ..CacheOverrides::default()
+        };
+
+        let items = detect_caches_with(&env, &overrides);
+        // 17 home-based entries + 1 distinct Windows local_app_data Poetry path.
+        assert_eq!(items.len(), 18, "{items:?}");
+
+        let conda_item = items
+            .iter()
+            .find(|i| i.title == "Conda package cache")
+            .unwrap();
+        assert_eq!(conda_item.safety, DevSafety::Command);
+        assert_eq!(conda_item.command.as_deref(), Some("conda clean --all"));
+        assert_eq!(conda_item.reclaimable, ReclaimableSize::NotApplicable);
+
+        for expected_safe in [
+            "Go build cache",
+            "Yarn cache",
+            "Yarn Berry cache",
+            "Cargo git cache",
+            "Rustup downloads",
+            "sccache",
+            "Maven repository",
+            "NuGet packages",
+            "Poetry cache",
+            "pre-commit cache",
+            "Deno cache",
+            "Playwright browsers",
+            "Puppeteer cache",
+            "Electron cache",
+            "electron-builder cache",
+        ] {
+            let item = items
+                .iter()
+                .find(|i| i.title == expected_safe)
+                .unwrap_or_else(|| panic!("missing cache: {expected_safe}"));
+            assert_eq!(item.safety, DevSafety::Safe, "{expected_safe}");
+            assert_eq!(
+                item.reclaimable,
+                ReclaimableSize::Measuring,
+                "{expected_safe}"
+            );
+            assert!(item.command.is_none(), "{expected_safe}");
+        }
+
+        let cy = items.iter().find(|i| i.title == "Cypress 13.6.0").unwrap();
+        assert_eq!(cy.safety, DevSafety::Review);
+        assert_eq!(cy.subtitle, "Current version");
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn phase_1_2_overrides_require_cache_evidence() {
+        let home = make_temp_dir("phase12-overrides");
+        let gocache = home.join("custom-go-build");
+        let yarn = home.join("custom-yarn");
+        let rustup = home.join("custom-rustup");
+        let sccache = home.join("custom-sccache");
+        let nuget = home.join("custom-nuget");
+        let pre_commit = home.join("custom-pre-commit");
+        let deno = home.join("custom-deno");
+        let playwright = home.join("custom-playwright");
+        let cypress = home.join("custom-cypress");
+
+        for dir in [
+            &gocache,
+            &yarn,
+            &rustup,
+            &sccache,
+            &nuget,
+            &pre_commit,
+            &deno,
+            &playwright,
+            &cypress,
+        ] {
+            fs::create_dir_all(dir.join("unrelated")).unwrap();
+        }
+        // Even with a `downloads` dir inside `custom-rustup`, missing rustup markers must reject it.
+        fs::create_dir_all(rustup.join("downloads")).unwrap();
+
+        let overrides = CacheOverrides {
+            gocache: Some(gocache.clone()),
+            yarn_cache_folder: Some(yarn.clone()),
+            rustup_home: Some(rustup.clone()),
+            sccache_dir: Some(sccache.clone()),
+            nuget_packages: Some(nuget.clone()),
+            pre_commit_home: Some(pre_commit.clone()),
+            deno_dir: Some(deno.clone()),
+            playwright_browsers_path: Some(playwright.clone()),
+            cypress_cache_folder: Some(cypress.clone()),
+            ..CacheOverrides::default()
+        };
+        let env = test_env(home.clone());
+        assert!(detect_caches_with(&env, &overrides).is_empty());
+
+        // Populate valid markers for each override.
+        fs::write(
+            gocache.join("README"),
+            b"This directory holds cached build artifacts from the Go build system.\n",
+        )
+        .unwrap();
+        fs::create_dir_all(yarn.join("v6").join(".tmp")).unwrap();
+        fs::write(rustup.join("settings.toml"), b"version = \"12\"\n").unwrap();
+        fs::create_dir_all(sccache.join("a").join("b")).unwrap();
+        fs::create_dir_all(nuget.join("serde").join("1.0.0")).unwrap();
+        fs::write(
+            nuget.join("serde").join("1.0.0").join("serde.1.0.0.nupkg"),
+            b"pkg",
+        )
+        .unwrap();
+        fs::write(pre_commit.join("db.db"), b"db").unwrap();
+        fs::create_dir_all(pre_commit.join("repoabcd12")).unwrap();
+        fs::create_dir_all(deno.join("deps").join("https")).unwrap();
+        fs::create_dir_all(playwright.join("chromium-1148")).unwrap();
+        fs::create_dir_all(cypress.join("13.6.0")).unwrap();
+        fs::write(cypress.join("13.6.0").join("binary_state.json"), b"{}").unwrap();
+
+        let items = detect_caches_with(&env, &overrides);
+        let titles: Vec<&str> = items.iter().map(|i| i.title.as_str()).collect();
+        assert_eq!(items.len(), 9, "{titles:?}");
+        for expected in [
+            "Go build cache",
+            "Yarn cache",
+            "Rustup downloads",
+            "sccache",
+            "NuGet packages",
+            "pre-commit cache",
+            "Deno cache",
+            "Playwright browsers",
+            "Cypress 13.6.0",
+        ] {
+            assert!(titles.contains(&expected), "missing {expected}: {titles:?}");
+        }
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn cypress_versions_keep_newest_mtime_and_highest_semver_as_review() {
+        let home = make_temp_dir("phase12-cypress");
+        let cy_root = home.join("Library").join("Caches").join("Cypress");
+        let v_old = cy_root.join("12.17.4");
+        let v_mid_recent = cy_root.join("13.6.0");
+        let v_high = cy_root.join("13.15.0");
+        for dir in [&v_old, &v_mid_recent, &v_high] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("binary_state.json"), b"{}").unwrap();
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        // Set future timestamps on binary_state.json so max(dir_mtime, file_mtime) is deterministic
+        // on both macOS and Windows.
+        set_file_mtime(&v_old.join("binary_state.json"), now + 60);
+        set_file_mtime(&v_mid_recent.join("binary_state.json"), now + 300);
+        set_file_mtime(&v_high.join("binary_state.json"), now + 180);
+
+        // Non-version or single-component folders are ignored.
+        fs::create_dir_all(cy_root.join("1")).unwrap();
+        fs::create_dir_all(cy_root.join("tmp")).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let external = make_temp_dir("phase12-cypress-ext");
+            symlink(&external, cy_root.join("11.0.0")).unwrap();
+            let items = detect_caches_with(&test_env(home.clone()), &CacheOverrides::default());
+            assert!(items.iter().all(|i| i.title != "Cypress 11.0.0"));
+            let _ = fs::remove_dir_all(&external);
+        }
+
+        let items = detect_caches_with(&test_env(home.clone()), &CacheOverrides::default());
+        assert_eq!(items.len(), 3, "{items:?}");
+
+        let old = items.iter().find(|i| i.title == "Cypress 12.17.4").unwrap();
+        assert_eq!(old.safety, DevSafety::Safe);
+        assert_eq!(old.subtitle, "Old version");
+
+        let mid = items.iter().find(|i| i.title == "Cypress 13.6.0").unwrap();
+        assert_eq!(mid.safety, DevSafety::Review);
+        assert_eq!(mid.subtitle, "Current version");
+
+        let high = items.iter().find(|i| i.title == "Cypress 13.15.0").unwrap();
+        assert_eq!(high.safety, DevSafety::Review);
+        assert_eq!(high.subtitle, "Current version");
+
+        let _ = fs::remove_dir_all(&home);
     }
 }
