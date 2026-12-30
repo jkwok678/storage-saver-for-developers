@@ -1,7 +1,8 @@
 //! Package manager and developer tool cache discovery.
 
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -10,6 +11,18 @@ use crate::platform;
 use crate::scan;
 
 use super::types::{DevEnv, DevGroup, DevItem, DevItemKind, DevSafety, ReclaimableSize};
+use super::versions;
+
+const VALIDATOR_SCAN_LIMIT: usize = 256;
+const MARKER_READ_LIMIT: u64 = 512;
+const PLAYWRIGHT_BROWSER_PREFIXES: &[&str] = &[
+    "chromium-",
+    "chromium_headless_shell-",
+    "firefox-",
+    "webkit-",
+    "ffmpeg-",
+    "winldd-",
+];
 
 /// Optional environment variable overrides for cache locations.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -22,6 +35,25 @@ pub(crate) struct CacheOverrides {
     pub(crate) gradle_user_home: Option<PathBuf>,
     pub(crate) gomodcache: Option<PathBuf>,
     pub(crate) gopath: Option<PathBuf>,
+    // Consumed by `detect_caches_with` in Phase 1.2.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) gocache: Option<PathBuf>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) yarn_cache_folder: Option<PathBuf>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) rustup_home: Option<PathBuf>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) sccache_dir: Option<PathBuf>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) nuget_packages: Option<PathBuf>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) pre_commit_home: Option<PathBuf>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) deno_dir: Option<PathBuf>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) playwright_browsers_path: Option<PathBuf>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) cypress_cache_folder: Option<PathBuf>,
 }
 
 impl CacheOverrides {
@@ -35,6 +67,15 @@ impl CacheOverrides {
             gradle_user_home: env_path("GRADLE_USER_HOME"),
             gomodcache: env_path("GOMODCACHE"),
             gopath: env_path("GOPATH"),
+            gocache: env_path("GOCACHE"),
+            yarn_cache_folder: env_path("YARN_CACHE_FOLDER"),
+            rustup_home: env_path("RUSTUP_HOME"),
+            sccache_dir: env_path("SCCACHE_DIR"),
+            nuget_packages: env_path("NUGET_PACKAGES"),
+            pre_commit_home: env_path("PRE_COMMIT_HOME"),
+            deno_dir: env_path("DENO_DIR"),
+            playwright_browsers_path: env_path("PLAYWRIGHT_BROWSERS_PATH"),
+            cypress_cache_folder: env_path("CYPRESS_CACHE_FOLDER"),
         }
     }
 }
@@ -276,16 +317,20 @@ pub(crate) fn detect_caches_with(env: &DevEnv, overrides: &CacheOverrides) -> Ve
     items
 }
 
+fn has_cachedir_tag(dir: &Path) -> bool {
+    is_real_file(&dir.join("CACHEDIR.TAG"))
+}
+
 /// uv tags its cache folder and keeps versioned buckets such as `wheels-v5` in it.
 fn looks_like_uv_cache(dir: &Path) -> bool {
     if !is_real_dir(dir) {
         return false;
     }
-    if fs::symlink_metadata(dir.join("CACHEDIR.TAG")).is_ok_and(|meta| meta.is_file()) {
+    if has_cachedir_tag(dir) {
         return true;
     }
     fs::read_dir(dir).is_ok_and(|entries| {
-        entries.flatten().any(|entry| {
+        entries.flatten().take(VALIDATOR_SCAN_LIMIT).any(|entry| {
             entry.file_type().is_ok_and(|ft| ft.is_dir())
                 && entry
                     .file_name()
@@ -298,6 +343,340 @@ fn looks_like_uv_cache(dir: &Path) -> bool {
                     })
         })
     })
+}
+
+/// Go's build cache writes a `README` mentioning the Go build system, a `trim.txt`
+/// timestamp, and 2-hex-digit shard folders (`00`..`ff`) containing `<hex>-a`/`<hex>-d` files.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn looks_like_go_build_cache(dir: &Path) -> bool {
+    if !is_real_dir(dir) {
+        return false;
+    }
+    if has_cachedir_tag(dir) || file_prefix_contains(&dir.join("README"), "Go build system") {
+        return true;
+    }
+    let has_trim = is_real_file(&dir.join("trim.txt"));
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut inspected_shards = 0usize;
+    for entry in entries.flatten().take(VALIDATOR_SCAN_LIMIT) {
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !is_hex_dir_name(name_str, 2) {
+            continue;
+        }
+        if has_trim {
+            return true;
+        }
+        if inspected_shards < 16 {
+            inspected_shards += 1;
+            if fs::read_dir(entry.path()).is_ok_and(|shard| {
+                shard.flatten().take(16).any(|item| {
+                    item.file_type().is_ok_and(|ft| ft.is_file())
+                        && item
+                            .file_name()
+                            .to_str()
+                            .is_some_and(is_go_cache_entry_name)
+                })
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Yarn v1 stores versioned buckets (`v6/.tmp` or `v6/npm-*`) and Yarn Berry stores
+/// locator archives (`*-npm-*.zip`, `*-patch-*.zip`, `*-builtin-*.zip`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn looks_like_yarn_cache(dir: &Path) -> bool {
+    if !is_real_dir(dir) {
+        return false;
+    }
+    if has_cachedir_tag(dir) {
+        return true;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten().take(VALIDATOR_SCAN_LIMIT) {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let path = entry.path();
+        if ft.is_dir() {
+            if name_str.starts_with("npm-")
+                && (is_real_file(&path.join(".yarn-metadata.json"))
+                    || is_real_file(&path.join(".yarn-tarball.tgz")))
+            {
+                return true;
+            }
+            if name_str
+                .strip_prefix('v')
+                .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+                && (is_real_dir(&path.join(".tmp"))
+                    || fs::read_dir(&path).is_ok_and(|sub| {
+                        sub.flatten().take(VALIDATOR_SCAN_LIMIT).any(|child| {
+                            child.file_type().is_ok_and(|cft| cft.is_dir())
+                                && child
+                                    .file_name()
+                                    .to_str()
+                                    .is_some_and(|n| n.starts_with("npm-"))
+                        })
+                    }))
+            {
+                return true;
+            }
+        } else if ft.is_file()
+            && let Some(stem) = name_str.strip_suffix(".zip")
+            && (stem.contains("-npm-") || stem.contains("-patch-") || stem.contains("-builtin-"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Only resolve `$RUSTUP_HOME/downloads` when the parent actually looks like a rustup home
+/// (`settings.toml` or `toolchains`), so `RUSTUP_HOME=~` can never match `~/Downloads`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn rustup_downloads_dir(rustup_home: &Path) -> Option<PathBuf> {
+    if !is_real_dir(rustup_home) {
+        return None;
+    }
+    if !is_real_file(&rustup_home.join("settings.toml"))
+        && !is_real_dir(&rustup_home.join("toolchains"))
+    {
+        return None;
+    }
+    let downloads = rustup_home.join("downloads");
+    is_real_dir(&downloads).then_some(downloads)
+}
+
+/// sccache shards local disk entries two hex nibbles deep (`<0..f>/<0..f>/<key>`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn looks_like_sccache_dir(dir: &Path) -> bool {
+    if !is_real_dir(dir) {
+        return false;
+    }
+    if has_cachedir_tag(dir) {
+        return true;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten().take(VALIDATOR_SCAN_LIMIT) {
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(|n| is_hex_dir_name(n, 1)) {
+            continue;
+        }
+        if fs::read_dir(entry.path()).is_ok_and(|sub| {
+            sub.flatten().take(32).any(|child| {
+                child.file_type().is_ok_and(|ft| ft.is_dir())
+                    && child
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|n| is_hex_dir_name(n, 1))
+            })
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+/// NuGet global-packages folders store `<pkg>/<version>/<pkg>.<version>.nupkg` (and `.nuspec`/`.nupkg.metadata`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn looks_like_nuget_packages(dir: &Path) -> bool {
+    if !is_real_dir(dir) {
+        return false;
+    }
+    if has_cachedir_tag(dir) {
+        return true;
+    }
+    let Ok(packages) = fs::read_dir(dir) else {
+        return false;
+    };
+    for pkg in packages.flatten().take(VALIDATOR_SCAN_LIMIT) {
+        if !pkg.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        let Ok(versions) = fs::read_dir(pkg.path()) else {
+            continue;
+        };
+        for ver in versions.flatten().take(16) {
+            if !ver.file_type().is_ok_and(|ft| ft.is_dir()) {
+                continue;
+            }
+            if !ver
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.bytes().next().is_some_and(|b| b.is_ascii_digit()))
+            {
+                continue;
+            }
+            if fs::read_dir(ver.path()).is_ok_and(|files| {
+                files.flatten().take(32).any(|file| {
+                    file.file_type().is_ok_and(|ft| ft.is_file())
+                        && file.file_name().to_str().is_some_and(|n| {
+                            let lower = n.to_ascii_lowercase();
+                            lower.ends_with(".nupkg")
+                                || lower.ends_with(".nuspec")
+                                || lower.ends_with(".nupkg.metadata")
+                                || lower.ends_with(".nupkg.sha512")
+                        })
+                })
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// pre-commit creates `db.db` alongside a `README` mentioning `pre-commit` and `repo*` folders.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn looks_like_pre_commit_home(dir: &Path) -> bool {
+    if !is_real_dir(dir) {
+        return false;
+    }
+    if has_cachedir_tag(dir) {
+        return true;
+    }
+    if !is_real_file(&dir.join("db.db")) {
+        return false;
+    }
+    if file_prefix_contains(&dir.join("README"), "pre-commit") {
+        return true;
+    }
+    fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().take(VALIDATOR_SCAN_LIMIT).any(|entry| {
+            entry.file_type().is_ok_and(|ft| ft.is_dir())
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("repo") && n.len() > 4)
+        })
+    })
+}
+
+/// Deno stores module caches under `deps/https`, `deps/http`, `npm/registry.npmjs.org`,
+/// `registries`, and `*_cache_v*` SQLite cache files.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn looks_like_deno_dir(dir: &Path) -> bool {
+    if !is_real_dir(dir) {
+        return false;
+    }
+    if has_cachedir_tag(dir)
+        || is_real_dir(&dir.join("deps").join("https"))
+        || is_real_dir(&dir.join("deps").join("http"))
+        || is_real_dir(&dir.join("npm").join("registry.npmjs.org"))
+        || is_real_dir(&dir.join("registries"))
+    {
+        return true;
+    }
+    fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().take(VALIDATOR_SCAN_LIMIT).any(|entry| {
+            entry.file_type().is_ok_and(|ft| ft.is_file())
+                && entry.file_name().to_str().is_some_and(|n| {
+                    n.starts_with("dep_analysis_cache_v")
+                        || n.starts_with("v8_code_cache_v")
+                        || n.starts_with("node_analysis_cache_v")
+                })
+        })
+    })
+}
+
+/// Playwright stores browser revisions as `<browser>-<revision>` directories (e.g. `chromium-1148`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn looks_like_playwright_browsers(dir: &Path) -> bool {
+    if !is_real_dir(dir) {
+        return false;
+    }
+    if has_cachedir_tag(dir) {
+        return true;
+    }
+    fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().take(VALIDATOR_SCAN_LIMIT).any(|entry| {
+            entry.file_type().is_ok_and(|ft| ft.is_dir())
+                && entry.file_name().to_str().is_some_and(|name| {
+                    PLAYWRIGHT_BROWSER_PREFIXES.iter().any(|prefix| {
+                        name.strip_prefix(prefix).is_some_and(|rev| {
+                            !rev.is_empty() && rev.bytes().all(|b| b.is_ascii_digit())
+                        })
+                    })
+                })
+        })
+    })
+}
+
+/// Cypress stores versioned directories (`13.6.0/`) containing `Cypress.app`, `Cypress/`, or `binary_state.json`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn looks_like_cypress_cache(dir: &Path) -> bool {
+    if !is_real_dir(dir) {
+        return false;
+    }
+    if has_cachedir_tag(dir) {
+        return true;
+    }
+    fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().take(VALIDATOR_SCAN_LIMIT).any(|entry| {
+            if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                return false;
+            }
+            let Some(key) = entry
+                .file_name()
+                .to_str()
+                .and_then(versions::parse_version_key)
+            else {
+                return false;
+            };
+            if key.nums.len() < 2 {
+                return false;
+            }
+            let path = entry.path();
+            is_real_dir(&path.join("Cypress.app"))
+                || is_real_dir(&path.join("Cypress"))
+                || is_real_file(&path.join("binary_state.json"))
+        })
+    })
+}
+
+fn file_prefix_contains(path: &Path, needle: &str) -> bool {
+    if !is_real_file(path) {
+        return false;
+    }
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let mut buf = Vec::new();
+    if file.take(MARKER_READ_LIMIT).read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    String::from_utf8_lossy(&buf).contains(needle)
+}
+
+fn is_hex_dir_name(name: &str, exact_len: usize) -> bool {
+    name.len() == exact_len && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_go_cache_entry_name(name: &str) -> bool {
+    name.strip_suffix("-a")
+        .or_else(|| name.strip_suffix("-d"))
+        .is_some_and(|hex| hex.len() >= 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 struct CacheMeta<'a> {
@@ -355,6 +734,10 @@ fn env_path(name: &str) -> Option<PathBuf> {
 
 fn is_real_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
+}
+
+fn is_real_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
 }
 
 fn canonical_key(path: &Path) -> PathBuf {
@@ -460,6 +843,7 @@ mod tests {
             gradle_user_home: Some(home.join(".gradle")),
             gomodcache: Some(gomod.clone()),
             gopath: Some(home.join("go")),
+            ..CacheOverrides::default()
         };
 
         let items = detect_caches_with(&env, &overrides);
@@ -538,5 +922,224 @@ mod tests {
 
         let _ = fs::remove_dir_all(&home);
         let _ = fs::remove_dir_all(&target);
+    }
+
+    #[test]
+    fn go_build_cache_validator_requires_go_markers() {
+        let root = make_temp_dir("val-gocache");
+        let dir = root.join("go-build");
+        fs::create_dir_all(dir.join("0a")).unwrap();
+        fs::write(dir.join("README"), b"# Regular project README\n").unwrap();
+        fs::write(dir.join("0a").join("notes.txt"), b"not cache").unwrap();
+        assert!(!looks_like_go_build_cache(&dir));
+
+        // Real Go build README matches.
+        fs::write(
+            dir.join("README"),
+            b"This directory holds cached build artifacts from the Go build system.\n",
+        )
+        .unwrap();
+        assert!(looks_like_go_build_cache(&dir));
+
+        // Without README, trim.txt + 2-hex shard dir matches.
+        fs::remove_file(dir.join("README")).unwrap();
+        assert!(!looks_like_go_build_cache(&dir));
+        fs::write(dir.join("trim.txt"), b"1700000000").unwrap();
+        assert!(looks_like_go_build_cache(&dir));
+
+        // Without trim.txt, a hex action/data entry inside a shard matches.
+        fs::remove_file(dir.join("trim.txt")).unwrap();
+        assert!(!looks_like_go_build_cache(&dir));
+        fs::write(
+            dir.join("0a").join("0123456789abcdef0123456789abcdef-a"),
+            b"",
+        )
+        .unwrap();
+        assert!(looks_like_go_build_cache(&dir));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn yarn_cache_validator_handles_v1_berry_and_rejects_unrelated_dirs() {
+        let root = make_temp_dir("val-yarn");
+
+        // Unrelated v1 folder and unrelated zip must not match.
+        let bogus = root.join("bogus");
+        fs::create_dir_all(bogus.join("v6").join("notes")).unwrap();
+        fs::create_dir_all(bogus.join("npm-my-app")).unwrap();
+        fs::write(bogus.join("archive.zip"), b"zip").unwrap();
+        assert!(!looks_like_yarn_cache(&bogus));
+
+        // Yarn v1 top-level (`v6/.tmp`).
+        let v1_root = root.join("yarn-v1");
+        fs::create_dir_all(v1_root.join("v6").join(".tmp")).unwrap();
+        assert!(looks_like_yarn_cache(&v1_root));
+
+        // Yarn v1 versioned dir directly (`npm-pkg/.yarn-metadata.json`).
+        let v1_inner = root.join("yarn-v1-inner");
+        fs::create_dir_all(v1_inner.join("npm-lodash-4.17.21")).unwrap();
+        fs::write(
+            v1_inner
+                .join("npm-lodash-4.17.21")
+                .join(".yarn-metadata.json"),
+            b"{}",
+        )
+        .unwrap();
+        assert!(looks_like_yarn_cache(&v1_inner));
+
+        // Yarn Berry cache (`*-npm-*.zip`).
+        let berry = root.join("yarn-berry");
+        fs::create_dir_all(&berry).unwrap();
+        fs::write(berry.join("lodash-npm-4.17.21-6382451519.zip"), b"zip").unwrap();
+        assert!(looks_like_yarn_cache(&berry));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rustup_downloads_validator_never_matches_plain_home_downloads() {
+        let root = make_temp_dir("val-rustup");
+        let fake_home = root.join("home");
+        fs::create_dir_all(fake_home.join("downloads")).unwrap();
+        assert_eq!(rustup_downloads_dir(&fake_home), None);
+
+        // With `settings.toml` or `toolchains`, `downloads` is accepted.
+        fs::write(fake_home.join("settings.toml"), b"version = \"12\"\n").unwrap();
+        assert_eq!(
+            rustup_downloads_dir(&fake_home),
+            Some(fake_home.join("downloads"))
+        );
+
+        fs::remove_file(fake_home.join("settings.toml")).unwrap();
+        fs::create_dir_all(fake_home.join("toolchains")).unwrap();
+        assert_eq!(
+            rustup_downloads_dir(&fake_home),
+            Some(fake_home.join("downloads"))
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sccache_and_nuget_validators_require_expected_structure() {
+        let root = make_temp_dir("val-sccache-nuget");
+
+        let sc = root.join("sccache");
+        fs::create_dir_all(sc.join("a").join("docs")).unwrap();
+        fs::create_dir_all(sc.join("g").join("h")).unwrap();
+        assert!(!looks_like_sccache_dir(&sc));
+        fs::create_dir_all(sc.join("a").join("f")).unwrap();
+        assert!(looks_like_sccache_dir(&sc));
+
+        let nuget = root.join("nuget");
+        fs::create_dir_all(nuget.join("newtonsoft.json").join("13.0.3")).unwrap();
+        fs::write(
+            nuget
+                .join("newtonsoft.json")
+                .join("13.0.3")
+                .join("README.txt"),
+            b"hi",
+        )
+        .unwrap();
+        assert!(!looks_like_nuget_packages(&nuget));
+        fs::write(
+            nuget
+                .join("newtonsoft.json")
+                .join("13.0.3")
+                .join("newtonsoft.json.13.0.3.nupkg"),
+            b"pkg",
+        )
+        .unwrap();
+        assert!(looks_like_nuget_packages(&nuget));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pre_commit_and_deno_validators_require_specific_markers() {
+        let root = make_temp_dir("val-precommit-deno");
+
+        let pc = root.join("pre-commit");
+        fs::create_dir_all(&pc).unwrap();
+        fs::write(pc.join("db.db"), b"sqlite").unwrap();
+        assert!(!looks_like_pre_commit_home(&pc));
+        fs::create_dir_all(pc.join("repo1a2b3c")).unwrap();
+        assert!(looks_like_pre_commit_home(&pc));
+        fs::remove_dir_all(pc.join("repo1a2b3c")).unwrap();
+        fs::write(
+            pc.join("README"),
+            b"This directory is maintained by pre-commit.\n",
+        )
+        .unwrap();
+        assert!(looks_like_pre_commit_home(&pc));
+
+        let deno = root.join("deno");
+        fs::create_dir_all(deno.join("deps").join("other")).unwrap();
+        fs::create_dir_all(deno.join("gen")).unwrap();
+        assert!(!looks_like_deno_dir(&deno));
+        fs::create_dir_all(deno.join("deps").join("https")).unwrap();
+        assert!(looks_like_deno_dir(&deno));
+        fs::remove_dir_all(deno.join("deps")).unwrap();
+        fs::write(deno.join("dep_analysis_cache_v2"), b"db").unwrap();
+        assert!(looks_like_deno_dir(&deno));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn playwright_and_cypress_validators_check_revisions_and_payloads() {
+        let root = make_temp_dir("val-browsers");
+
+        let pw = root.join("ms-playwright");
+        fs::create_dir_all(pw.join("chromium-notes")).unwrap();
+        fs::create_dir_all(pw.join("chromium-")).unwrap();
+        assert!(!looks_like_playwright_browsers(&pw));
+        fs::create_dir_all(pw.join("chromium-1148")).unwrap();
+        assert!(looks_like_playwright_browsers(&pw));
+
+        let cy = root.join("cypress");
+        fs::create_dir_all(cy.join("13.6.0")).unwrap();
+        fs::create_dir_all(cy.join("1")).unwrap();
+        fs::write(cy.join("1").join("binary_state.json"), b"{}").unwrap();
+        assert!(!looks_like_cypress_cache(&cy));
+        fs::write(cy.join("13.6.0").join("binary_state.json"), b"{}").unwrap();
+        assert!(looks_like_cypress_cache(&cy));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_validators_reject_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = make_temp_dir("val-symlinks");
+        let target = root.join("real-cache");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(
+            target.join("CACHEDIR.TAG"),
+            b"Signature: 8a477f597d28d172789f06886806bc55",
+        )
+        .unwrap();
+        let link = root.join("linked-cache");
+        symlink(&target, &link).unwrap();
+
+        assert!(!looks_like_go_build_cache(&link));
+        assert!(!looks_like_yarn_cache(&link));
+        assert!(!looks_like_sccache_dir(&link));
+        assert!(!looks_like_nuget_packages(&link));
+        assert!(!looks_like_pre_commit_home(&link));
+        assert!(!looks_like_deno_dir(&link));
+        assert!(!looks_like_playwright_browsers(&link));
+        assert!(!looks_like_cypress_cache(&link));
+
+        let rustup = root.join("rustup");
+        fs::create_dir_all(&rustup).unwrap();
+        fs::write(rustup.join("settings.toml"), b"").unwrap();
+        symlink(&target, rustup.join("downloads")).unwrap();
+        assert_eq!(rustup_downloads_dir(&rustup), None);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

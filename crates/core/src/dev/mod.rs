@@ -9,6 +9,7 @@ mod sizing;
 mod temp;
 mod trash;
 mod types;
+mod versions;
 
 #[cfg(test)]
 mod tests;
