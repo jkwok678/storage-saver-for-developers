@@ -267,7 +267,7 @@ fn explain_claude_temp_session(
                     .is_some_and(|eval| eval.safety == DevSafety::Safe));
         let allocated_bytes = measure_allocated(path, is_symlink);
         if is_rebuildable {
-            let kind = if matches!(name, "node_modules" | ".venv" | "venv") {
+            let kind = if matches!(name, "node_modules" | ".venv" | "venv" | "Pods") {
                 "deps"
             } else {
                 "build"
@@ -632,7 +632,7 @@ fn explain_project_artifact(
         original_file_count: 0,
         reasons: eval.reasons,
         safe_parts: Vec::new(),
-        command: None,
+        command: eval.command.filter(|_| !in_use).map(str::to_owned),
     })
 }
 

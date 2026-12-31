@@ -736,13 +736,19 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         let modules = root.join("node_modules");
         let dist = root.join("dist");
-        for dir in [&modules, &dist] {
+        let pods = root.join("Pods");
+        for dir in [&modules, &dist, &pods] {
             fs::create_dir_all(dir).unwrap();
         }
-        for file in ["package.json", "package-lock.json"] {
+        for file in [
+            "package.json",
+            "package-lock.json",
+            "Podfile",
+            "Podfile.lock",
+        ] {
             fs::write(root.join(file), "").unwrap();
         }
-        let reqs: Vec<_> = [&modules, &dist]
+        let reqs: Vec<_> = [&modules, &dist, &pods]
             .into_iter()
             .map(|path| DevTrashRequest {
                 id: path.to_string_lossy().into_owned(),
@@ -769,14 +775,18 @@ mod tests {
         };
 
         let during_install = results(now);
-        let error = during_install[0].as_ref().unwrap_err();
-        assert!(error.contains("still be installing"), "{error}");
-        // Later, the lockfile still vouches for node_modules. Git does not ignore dist, so
-        // it is not the safe item the scan found.
+        for index in [0, 2] {
+            let error = during_install[index].as_ref().unwrap_err();
+            assert!(error.contains("still be installing"), "{error}");
+        }
+        // Later, the lockfile still vouches for node_modules. Git ignores neither of the others,
+        // so they are not the safe items the scan found.
         let later = results(now + 3600);
         assert!(later[0].is_ok(), "{later:?}");
-        let error = later[1].as_ref().unwrap_err();
-        assert!(error.contains("Scan again"), "{error}");
+        for index in [1, 2] {
+            let error = later[index].as_ref().unwrap_err();
+            assert!(error.contains("Scan again"), "{error}");
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

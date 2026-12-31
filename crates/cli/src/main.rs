@@ -436,7 +436,7 @@ fn classify_kind(item: &DevItem) -> &'static str {
                 .and_then(|p| Path::new(p).file_name())
                 .and_then(|n| n.to_str())
                 .unwrap_or("");
-            if matches!(leaf, "node_modules" | ".venv" | "venv") {
+            if matches!(leaf, "node_modules" | ".venv" | "venv" | "Pods") {
                 "deps"
             } else {
                 "build"
