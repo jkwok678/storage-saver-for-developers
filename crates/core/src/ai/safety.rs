@@ -11,9 +11,13 @@ use crate::scan::trash::with_canonical;
 const SAFE_FOLDERS: &[&str] = &[
     ".npm",
     ".cargo/registry",
+    ".cargo/git",
+    ".rustup/downloads",
     ".gradle/caches",
     ".bun/install/cache",
     ".yarn/berry/cache",
+    ".m2/repository",
+    ".nuget/packages",
     "go/pkg/mod",
 ];
 
