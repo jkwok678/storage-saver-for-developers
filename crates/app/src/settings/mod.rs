@@ -1,4 +1,4 @@
-//! Settings: connecting the accounts the AI Advisor uses, and updating the app.
+//! Settings: connecting the accounts the AI Advisor uses, updating the app, and the disclaimer.
 
 mod updates;
 
@@ -7,11 +7,12 @@ use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::{
-    Context, Entity, FontWeight, Role, Subscription, TestSupportExt as _, Window, div, prelude::*,
-    px, rgb,
+    App, Context, Entity, FontWeight, Role, Subscription, TestSupportExt as _, Window, div,
+    prelude::*, px, rgb,
 };
 
 use crate::ai::{AiProviders, ProviderId, error_banner, style};
+use crate::disclaimer;
 use crate::paths::Os;
 use crate::theme::palette;
 use crate::updates::Updates;
@@ -159,6 +160,36 @@ impl SettingsView {
     }
 }
 
+fn disclaimer_section(cx: &App) -> impl IntoElement + use<> {
+    let text = disclaimer::full(Os::current());
+    div()
+        .id("disclaimer")
+        .test_support()
+        .role(Role::Region)
+        .aria_label("Disclaimer")
+        .mt(px(12.0))
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            div()
+                .id("disclaimer-title")
+                .role(Role::Heading)
+                .aria_label("Disclaimer")
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("Disclaimer"),
+        )
+        .child(
+            div()
+                .id("disclaimer-text")
+                .role(Role::Paragraph)
+                .aria_label(text.clone())
+                .text_size(px(12.5))
+                .text_color(cx.theme().muted_foreground)
+                .child(text),
+        )
+}
+
 impl Render for SettingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let [first, second] = ProviderId::ALL.map(|id| self.account(id, cx));
@@ -196,7 +227,8 @@ impl Render for SettingsView {
                                 .child(second),
                         )
                         .children(error.map(|error| error_banner(error, cx)))
-                        .child(self.updates_section(cx)),
+                        .child(self.updates_section(cx))
+                        .child(disclaimer_section(cx)),
                 ),
             )
     }
@@ -260,6 +292,15 @@ mod tests {
 
     fn is(label: &str, disabled: bool) -> Option<(String, bool)> {
         Some((label.to_string(), disabled))
+    }
+
+    #[gpui_kit::test]
+    fn the_disclaimer_is_shown(cx: &mut TestAppContext) {
+        let (_, cx) = open(vec![], cx);
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("disclaimer").is_some());
+        });
     }
 
     #[gpui_kit::test]

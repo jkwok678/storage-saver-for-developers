@@ -6,6 +6,7 @@ mod backend;
 mod browse;
 mod crumbs;
 mod developer;
+mod disclaimer;
 mod diskmap;
 mod folder_scan;
 mod format;

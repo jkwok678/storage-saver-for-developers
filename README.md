@@ -5,7 +5,11 @@ Built in Rust with [GPUI Kit](https://gpui-kit.com).
 
 It finds ordinary large files and the leftovers coding tools leave behind: Git worktrees,
 `node_modules` and `target` folders, package caches, AI tool history, temp sessions, and Docker
-images. Cleanup always goes through the Trash or Recycle Bin, and protected paths stay blocked.
+images. Files always go through the Trash or Recycle Bin, and protected paths stay blocked. Docker
+items are the exception: removing them is permanent.
+
+> [!WARNING]
+> Be careful about what you delete. You are responsible for it; see the [disclaimer](#disclaimer).
 
 - **Browse**: folder-by-folder size table with sorting and live directory measurements, for the
   boot disk and any other local drive.
@@ -123,3 +127,17 @@ cargo test --workspace --locked
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the crate layout and how to send a change.
+
+## Disclaimer
+
+Be careful about what you delete. Safety verdicts and AI suggestions can be wrong, so check each item
+and back up anything important first. Emptying the Trash or Recycle Bin and removing Docker items
+cannot be undone.
+
+Storage Saver is provided as is, without warranty of any kind. You are responsible for what you
+delete, and to the extent the law allows, its authors are not liable for lost data or any other damage
+from using it.
+
+## License
+
+Storage Saver is licensed under the [Apache License 2.0](LICENSE).

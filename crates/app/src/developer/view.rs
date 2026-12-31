@@ -24,6 +24,7 @@ use storage_saver_core::dev::{
 use super::prefs::Prefs;
 use super::scan::DevScan;
 use crate::ai::style::{RED, filled, primary};
+use crate::disclaimer;
 use crate::format::format_bytes;
 use crate::icons::AppIcon;
 use crate::paths::Os;
@@ -1600,7 +1601,8 @@ impl DeveloperView {
                                     .text_size(px(11.5))
                                     .text_color(cx.theme().muted_foreground)
                                     .child(detail),
-                            ),
+                            )
+                            .child(reminder_line(cx)),
                     )
                     .child(
                         div()
@@ -2302,6 +2304,7 @@ impl DeveloperView {
                                     .text_color(cx.theme().muted_foreground)
                                     .child(detail),
                             )
+                            .child(reminder_line(cx))
                             .child(estimate_line(summary, cx)),
                     )
                     .child(
@@ -2419,6 +2422,17 @@ impl DeveloperView {
 
 fn small(id: impl Into<ElementId>) -> Button {
     Button::new(id).xsmall().h(px(24.0)).px(px(8.0))
+}
+
+fn reminder_line(cx: &App) -> impl IntoElement + use<> {
+    div()
+        .id("confirm-reminder")
+        .test_support()
+        .role(Role::Paragraph)
+        .aria_label(disclaimer::REMINDER)
+        .text_size(px(11.5))
+        .text_color(cx.theme().muted_foreground)
+        .child(disclaimer::REMINDER)
 }
 
 fn estimate_line(summary: String, cx: &App) -> impl IntoElement + use<> {

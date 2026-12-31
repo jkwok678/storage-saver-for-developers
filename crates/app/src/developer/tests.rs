@@ -554,6 +554,7 @@ fn multi_select_trash_cancel_confirm_and_partial_failure(cx: &mut TestAppContext
     // Ask -> Cancel returns to Idle without calling trash_dev_items.
     click("ask-trash", cx);
     assert_eq!(mode(&view, cx), CleanupMode::Confirm);
+    assert!(on_screen("confirm-reminder", cx));
     click("cancel-trash", cx);
     assert_eq!(mode(&view, cx), CleanupMode::Idle);
     assert!(backend.dev_trash_requests.lock().unwrap().is_empty());
@@ -1339,6 +1340,7 @@ fn docker_confirm_names_everything_and_a_double_click_does_not_remove(cx: &mut T
         assert!(on_screen(("confirm-name", index), cx));
         assert!(shows(&format!("image:{index}"), cx));
     }
+    assert!(on_screen("confirm-reminder", cx));
     assert!(backend.docker_remove_requests.lock().unwrap().is_empty());
     second_click("confirm-trash", cx);
     assert_eq!(mode(&view, cx), CleanupMode::Confirm);
