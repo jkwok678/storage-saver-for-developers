@@ -91,6 +91,16 @@ const CREDENTIAL_PATHS: &[&str] = &[
     ".gemini/antigravity-acp/settings.json",
     "Library/Application Support/Antigravity/User/globalStorage",
     "Library/Application Support/Antigravity/User/settings.json",
+    // Android signing and ADB keys
+    ".android/debug.keystore",
+    ".android/adbkey",
+    ".android/adbkey.pub",
+    // Ollama's sign-in key
+    ".ollama/id_ed25519",
+    ".ollama/id_ed25519.pub",
+    // Hugging Face sign-ins
+    ".cache/huggingface/token",
+    ".cache/huggingface/stored_tokens",
 ];
 
 const DOCKER_DISK_IMAGES: &[&str] = &["docker.raw", "docker_data.vhdx"];
@@ -113,6 +123,8 @@ const CLAUDE_PROTECTED: &[&str] = &[
     "agents",
 ];
 const PI_PROTECTED: &[&str] = &["auth.json", "settings.json"];
+const ANDROID_PROTECTED: &[&str] = &["debug.keystore", "adbkey", "adbkey.pub"];
+const HF_PROTECTED: &[&str] = &["token", "stored_tokens"];
 
 pub fn credential_paths() -> impl Iterator<Item = &'static str> {
     CREDENTIAL_PATHS
@@ -188,6 +200,14 @@ pub(crate) fn extra_credential_paths(
         }
     }
     out
+}
+
+pub(crate) fn android_credential_paths(base: &Path) -> impl Iterator<Item = PathBuf> {
+    ANDROID_PROTECTED.iter().map(|rel| base.join(rel))
+}
+
+pub(crate) fn hf_credential_paths(base: &Path) -> impl Iterator<Item = PathBuf> {
+    HF_PROTECTED.iter().map(|rel| base.join(rel))
 }
 
 /// Checks whether `path` is inside a protected credential path or is an ancestor containing one.
@@ -277,6 +297,8 @@ fn holds_credentials(path: &Path) -> bool {
     let codex_homes = with_canonical(env_dir("CODEX_HOME"));
     let claude_dirs = with_canonical(env_dir("CLAUDE_CONFIG_DIR"));
     let pi_dirs = with_canonical(env_dir("PI_CODING_AGENT_DIR"));
+    let android_homes = with_canonical(env_dir("ANDROID_USER_HOME"));
+    let hf_homes = with_canonical(env_dir("HF_HOME"));
     let memory_dirs: Vec<PathBuf> = homes
         .iter()
         .map(|home| home.join(".claude"))
@@ -303,6 +325,12 @@ fn holds_credentials(path: &Path) -> bool {
     }
     for pi in &pi_dirs {
         extra.extend(extra_credential_paths(None, None, Some(pi)));
+    }
+    for android in &android_homes {
+        extra.extend(android_credential_paths(android));
+    }
+    for hf in &hf_homes {
+        extra.extend(hf_credential_paths(hf));
     }
     if homes.is_empty() {
         holds_credentials_under(path, None, &extra)

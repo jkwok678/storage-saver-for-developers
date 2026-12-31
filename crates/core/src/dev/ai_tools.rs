@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use super::types::{
     DevEnv, DevEvidence, DevGroup, DevItem, DevItemKind, DevSafety, DevScanConfig, ReclaimableSize,
 };
+use super::versions::{VersionKey, parse_version_key};
 
 const DAY_SECS: u64 = 86_400;
 
@@ -667,39 +668,6 @@ fn push_old_versions(
             ),
         );
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct VersionKey {
-    nums: Vec<u64>,
-    is_release: bool,
-    pre: String,
-}
-
-fn parse_version_key(name: &str) -> Option<VersionKey> {
-    let trimmed = name
-        .strip_prefix('v')
-        .or_else(|| name.strip_prefix('V'))
-        .unwrap_or(name);
-    let (core, pre) = match trimmed.split_once('-') {
-        Some((c, p)) => (c, Some(p)),
-        None => (trimmed, None),
-    };
-    let mut nums = Vec::new();
-    for part in core.split('.') {
-        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        nums.push(part.parse::<u64>().ok()?);
-    }
-    if nums.is_empty() {
-        return None;
-    }
-    Some(VersionKey {
-        nums,
-        is_release: pre.is_none(),
-        pre: pre.unwrap_or("").to_owned(),
-    })
 }
 
 fn claude_temp_roots(env: &DevEnv) -> Vec<PathBuf> {

@@ -398,6 +398,10 @@ fn only_known_caches_and_logs_count_as_safe() {
         "Library/Developer/Xcode/DerivedData",
         "Library/Developer/Xcode/DerivedData/App-abc",
         ".npm/_cacache",
+        ".cargo/git",
+        ".rustup/downloads",
+        ".nuget/packages",
+        ".pub-cache/hosted",
         "Library/Containers/com.example.app/Data/Library/Caches/images",
     ] {
         assert!(safe(rel), "{rel}");
@@ -408,6 +412,12 @@ fn only_known_caches_and_logs_count_as_safe() {
         "Library/CachesBackup/a",
         "Library/Containers/com.example.app/Data/Documents",
         ".cache/huggingface/hub",
+        "Library/Caches/deno",
+        "Library/Caches/JetBrains/RustRover2025.1",
+        ".m2/repository",
+        ".pub-cache",
+        ".pub-cache/bin",
+        ".rustup/toolchains/stable",
         ".ssh",
         "Documents/taxes.pdf",
     ] {

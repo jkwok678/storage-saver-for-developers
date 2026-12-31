@@ -5,18 +5,22 @@ use std::fs::{self, Metadata};
 use std::path::{Component, Path};
 use std::time::UNIX_EPOCH;
 
+use super::caches::holds_deno_storage;
 use super::projects::artifact_proof_holds;
 use super::temp::{
     canonical_key, claude_temp_roots, inspect_tree, is_rebuildable_dir, is_safe_temp_cache,
     is_session_uuid,
 };
 use super::types::{DevEnv, DevItem, DevItemKind, DevSafety, DevTrashOutcome, DevTrashRequest};
+use super::{jetbrains, local_models, toolchains};
 use crate::scan::TrashOutcome;
 
 pub(crate) const CLAUDE_IN_USE_SECS: u64 = 3_600;
 const CLAUDE_RECENT_SECS: u64 = 86_400;
 const TEMP_RECENT_SECS: u64 = 600;
 const PID_REUSE_TOLERANCE_SECS: u64 = 60;
+const IDE_IN_USE: &str = "This JetBrains IDE appears to be running.";
+const AVD_IN_USE: &str = "This Android Virtual Device appears to be running (lockfile present).";
 
 /// Guard any Trash operation (including AI Advisor cards) against active or recently active
 /// Claude Code sessions and their transcripts.
@@ -136,6 +140,13 @@ pub(crate) fn check_path_not_in_use_with(
                 }
             }
         }
+    }
+
+    if toolchains::avd_in_use(target) || toolchains::avd_in_use(resolved) {
+        return Err(AVD_IN_USE.into());
+    }
+    if jetbrains::in_use(resolved, env) {
+        return Err(IDE_IN_USE.into());
     }
 
     Ok(())
@@ -410,7 +421,27 @@ fn check_still_safe(
                 return Err("This history changed recently and may still be in use.".into());
             }
         }
-        DevItemKind::PackageCache | DevItemKind::AiToolCache => {}
+        DevItemKind::PackageCache => {
+            if toolchains::derived_data_in_use(path, env) {
+                return Err(
+                    "This Xcode DerivedData folder changed recently and may still be in use."
+                        .into(),
+                );
+            }
+            if toolchains::avd_in_use(path) {
+                return Err(AVD_IN_USE.into());
+            }
+            if jetbrains::in_use(path, env) {
+                return Err(IDE_IN_USE.into());
+            }
+            if local_models::is_downloading(path, env.now_secs) {
+                return Err("This download changed recently and may not be finished.".into());
+            }
+            if item.safety == DevSafety::Safe && holds_deno_storage(path) {
+                return Err("This cache now holds Deno databases. Scan again.".into());
+            }
+        }
+        DevItemKind::AiToolCache => {}
         DevItemKind::AiToolKeep | DevItemKind::GitWorktree => {
             return Err("Storage Saver never moves this kind of item.".into());
         }
@@ -487,7 +518,7 @@ pub(crate) fn active_claude_sessions(claude_config_dir: Option<&Path>) -> HashSe
 }
 
 #[cfg(unix)]
-fn pid_is_alive(pid: i64) -> bool {
+pub(super) fn pid_is_alive(pid: i64) -> bool {
     let Ok(pid) = i32::try_from(pid) else {
         return false;
     };
@@ -502,7 +533,7 @@ fn pid_is_alive(pid: i64) -> bool {
 }
 
 #[cfg(not(unix))]
-fn pid_is_alive(_pid: i64) -> bool {
+pub(super) fn pid_is_alive(_pid: i64) -> bool {
     true
 }
 
@@ -884,5 +915,150 @@ mod tests {
         assert!(active.contains("sess-reused"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refuses_recent_xcode_derived_data_and_locked_android_avd() {
+        let root = std::env::temp_dir().join(format!(
+            "storage-saver-trash-toolchains-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let derived_proj = root.join("Library/Developer/Xcode/DerivedData/MyApp-abc");
+        let avd_dir = root.join(".android/avd/Pixel_8.avd");
+        let objects = derived_proj.join("Build/Intermediates.noindex/App.build/Objects");
+        fs::create_dir_all(&objects).unwrap();
+        fs::write(objects.join("main.o"), b"o").unwrap();
+        fs::create_dir_all(&avd_dir).unwrap();
+        fs::write(avd_dir.join("config.ini"), b"avd.ini.encoding=UTF-8\n").unwrap();
+        fs::write(avd_dir.join("hardware-qemu.ini.lock"), b"42").unwrap();
+
+        let now = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut live_env = test_env(None, now);
+        live_env.home = Some(root.clone());
+
+        let reqs = vec![
+            DevTrashRequest {
+                id: "derived".into(),
+                path: derived_proj.to_string_lossy().into_owned(),
+                kind: DevItemKind::PackageCache,
+            },
+            DevTrashRequest {
+                id: "avd".into(),
+                path: avd_dir.to_string_lossy().into_owned(),
+                kind: DevItemKind::PackageCache,
+            },
+        ];
+
+        // Fresh DerivedData and locked AVD must both be refused.
+        let blocked = trash_dev_items_with(&reqs, &live_env, &found(&reqs), fake_ok);
+        assert!(blocked[0].result.is_err(), "{:?}", blocked[0].result);
+        assert!(blocked[1].result.is_err(), "{:?}", blocked[1].result);
+
+        // Locked AVD is also blocked by the general in-use guard.
+        let avd_resolved = dunce::canonicalize(&avd_dir).unwrap();
+        assert!(check_path_not_in_use_with(&avd_dir, &avd_resolved, &live_env).is_err());
+
+        fs::remove_file(avd_dir.join("hardware-qemu.ini.lock")).unwrap();
+        let mut stale_env = test_env(None, now + 3_600);
+        stale_env.home = Some(root.clone());
+
+        // One object file, far below folders that have not changed, is enough to refuse.
+        let object = fs::File::options()
+            .write(true)
+            .open(objects.join("main.o"))
+            .unwrap();
+        let set_modified = |secs| {
+            object
+                .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(secs))
+                .unwrap();
+        };
+        set_modified(now + 3_590);
+        let building = trash_dev_items_with(&reqs, &stale_env, &found(&reqs), fake_ok);
+        assert!(building[0].result.is_err(), "{:?}", building[0].result);
+        set_modified(now);
+
+        // Once DerivedData ages past 10 minutes and the AVD lockfile is gone, both pass.
+        let allowed = trash_dev_items_with(&reqs, &stale_env, &found(&reqs), fake_ok);
+        assert!(allowed[0].result.is_ok(), "{:?}", allowed[0].result);
+        assert!(allowed[1].result.is_ok(), "{:?}", allowed[1].result);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refuses_a_cache_that_gained_deno_databases_since_the_scan() {
+        let root =
+            std::env::temp_dir().join(format!("storage-saver-trash-deno-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let reqs = vec![DevTrashRequest {
+            id: "deno".into(),
+            path: root.to_string_lossy().into_owned(),
+            kind: DevItemKind::PackageCache,
+        }];
+        let env = test_env(None, 0);
+        let safe = |id: &str| {
+            found(&reqs)(id).map(|item| DevItem {
+                safety: DevSafety::Safe,
+                ..item
+            })
+        };
+        let result = || {
+            trash_dev_items_with(&reqs, &env, &safe, fake_ok)
+                .remove(0)
+                .result
+        };
+        assert!(result().is_ok());
+        fs::create_dir_all(root.join("location_data").join("0a1b")).unwrap();
+        assert!(result().is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refuses_a_running_ide_and_an_unfinished_download() {
+        let root =
+            std::env::temp_dir().join(format!("storage-saver-trash-phase3-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ide = root.join("Library/Caches/JetBrains/RustRover2025.1");
+        let model = root.join(".cache/huggingface/hub/models--org--name");
+        fs::create_dir_all(&ide).unwrap();
+        fs::create_dir_all(model.join("blobs")).unwrap();
+        fs::write(ide.join(".port"), b"").unwrap();
+        let reqs: Vec<_> = [&ide, &model]
+            .into_iter()
+            .map(|path| DevTrashRequest {
+                id: path.to_string_lossy().into_owned(),
+                path: path.to_string_lossy().into_owned(),
+                kind: DevItemKind::PackageCache,
+            })
+            .collect();
+        let now = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let env_at = |now| {
+            let mut env = test_env(None, now);
+            env.home = Some(root.clone());
+            env
+        };
+
+        let env = env_at(now);
+        for outcome in trash_dev_items_with(&reqs, &env, &found(&reqs), fake_ok) {
+            assert!(outcome.result.is_err(), "{outcome:?}");
+        }
+        // Also when it was not found by a scan.
+        assert!(check_path_not_in_use_with(&ide, &ide, &env).is_err());
+
+        fs::remove_file(ide.join(".port")).unwrap();
+        for outcome in trash_dev_items_with(&reqs, &env_at(now + 3_600), &found(&reqs), fake_ok) {
+            assert!(outcome.result.is_ok(), "{outcome:?}");
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

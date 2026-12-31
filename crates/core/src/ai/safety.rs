@@ -11,17 +11,28 @@ use crate::scan::trash::with_canonical;
 const SAFE_FOLDERS: &[&str] = &[
     ".npm",
     ".cargo/registry",
+    ".cargo/git",
+    ".rustup/downloads",
     ".gradle/caches",
     ".bun/install/cache",
     ".yarn/berry/cache",
+    ".nuget/packages",
+    ".pub-cache/hosted",
+    ".pub-cache/git",
     "go/pkg/mod",
 ];
 
 /// Safe inside, but the folder itself should stay in place.
 const SAFE_CONTENTS: &[&str] = &[".cache"];
 
-/// Inside a safe folder, yet holding sign-ins or downloads too big to call disposable.
-const NOT_SAFE: &[&str] = &[".cache/huggingface"];
+/// Inside a safe folder, yet holding sign-ins, databases or downloads too big to call disposable.
+const NOT_SAFE: &[&str] = &[
+    ".cache/huggingface",
+    ".cache/deno",
+    "Library/Caches/deno",
+    // Local History.
+    "Library/Caches/JetBrains",
+];
 
 /// Shell histories often hold pasted passwords and tokens.
 const HISTORIES: &[&str] = &[".zsh_history", ".bash_history"];
@@ -75,6 +86,9 @@ const PRIVATE_PATTERNS: &[&str] = &[
     "storage-saver-*/**",
     "*.pem",
     "*.key",
+    "*.keystore",
+    "adbkey",
+    "adbkey.pub",
     "id_rsa*",
     "id_ed25519*",
     "auth.json",
