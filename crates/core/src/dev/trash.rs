@@ -5,6 +5,7 @@ use std::fs::{self, Metadata};
 use std::path::{Component, Path};
 use std::time::UNIX_EPOCH;
 
+use super::caches::holds_deno_storage;
 use super::projects::artifact_proof_holds;
 use super::temp::{
     canonical_key, claude_temp_roots, inspect_tree, is_rebuildable_dir, is_safe_temp_cache,
@@ -410,7 +411,12 @@ fn check_still_safe(
                 return Err("This history changed recently and may still be in use.".into());
             }
         }
-        DevItemKind::PackageCache | DevItemKind::AiToolCache => {}
+        DevItemKind::PackageCache => {
+            if item.safety == DevSafety::Safe && holds_deno_storage(path) {
+                return Err("This cache now holds Deno databases. Scan again.".into());
+            }
+        }
+        DevItemKind::AiToolCache => {}
         DevItemKind::AiToolKeep | DevItemKind::GitWorktree => {
             return Err("Storage Saver never moves this kind of item.".into());
         }
@@ -884,5 +890,35 @@ mod tests {
         assert!(active.contains("sess-reused"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refuses_a_cache_that_gained_deno_databases_since_the_scan() {
+        let root =
+            std::env::temp_dir().join(format!("storage-saver-trash-deno-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let reqs = vec![DevTrashRequest {
+            id: "deno".into(),
+            path: root.to_string_lossy().into_owned(),
+            kind: DevItemKind::PackageCache,
+        }];
+        let env = test_env(None, 0);
+        let safe = |id: &str| {
+            found(&reqs)(id).map(|item| DevItem {
+                safety: DevSafety::Safe,
+                ..item
+            })
+        };
+        let result = || {
+            trash_dev_items_with(&reqs, &env, &safe, fake_ok)
+                .remove(0)
+                .result
+        };
+        assert!(result().is_ok());
+        fs::create_dir_all(root.join("location_data").join("0a1b")).unwrap();
+        assert!(result().is_err());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

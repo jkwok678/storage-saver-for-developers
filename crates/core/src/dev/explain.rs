@@ -164,8 +164,7 @@ pub(crate) fn explain_path_with_overrides(
         exp
     } else if let Some(exp) = explain_temp_entry(path, &resolved, &meta, env, is_symlink) {
         exp
-    } else if let Some(exp) =
-        explain_known_cache(path, &resolved, &meta, env, cache_overrides, is_symlink)
+    } else if let Some(exp) = explain_known_cache(path, &resolved, env, cache_overrides, is_symlink)
     {
         exp
     } else if !is_symlink
@@ -1548,7 +1547,6 @@ fn default_suggested_action(verdict: DevSafety) -> &'static str {
 fn explain_known_cache(
     path: &Path,
     resolved: &Path,
-    _meta: &Metadata,
     env: &DevEnv,
     cache_overrides: &CacheOverrides,
     is_symlink: bool,
@@ -1566,11 +1564,11 @@ fn explain_known_cache(
         exists: true,
         verdict: classification.safety.verdict_slug().into(),
         kind: "cache".into(),
-        owner: None,
+        owner: classification.owner.map(str::to_owned),
         project: None,
         project_exists: None,
         state: None,
-        in_use: false,
+        in_use: classification.safety == DevSafety::InUse,
         branch: None,
         merged_into: None,
         upstream_gone: None,
@@ -2235,7 +2233,6 @@ mod tests {
             &yarn_berry,
             &cargo_git,
             &rustup_dl,
-            &maven,
             &nuget,
             &pre_commit,
             &playwright,
@@ -2245,6 +2242,11 @@ mod tests {
             assert_eq!(exp.verdict, "safe", "{}", path.display());
             assert_eq!(exp.kind, "cache", "{}", path.display());
         }
+
+        // `mvn install` puts builds here that cannot be downloaded again.
+        let maven_exp = explain_path_with(&maven, &env, &cfg);
+        assert_eq!(maven_exp.verdict, "review");
+        assert_eq!(maven_exp.kind, "cache");
 
         // Rustup toolchains must NEVER be classified as a safe cache.
         let tc_exp = explain_path_with(&rustup_tc, &env, &cfg);

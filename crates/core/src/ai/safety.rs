@@ -16,7 +16,6 @@ const SAFE_FOLDERS: &[&str] = &[
     ".gradle/caches",
     ".bun/install/cache",
     ".yarn/berry/cache",
-    ".m2/repository",
     ".nuget/packages",
     "go/pkg/mod",
 ];
@@ -24,8 +23,8 @@ const SAFE_FOLDERS: &[&str] = &[
 /// Safe inside, but the folder itself should stay in place.
 const SAFE_CONTENTS: &[&str] = &[".cache"];
 
-/// Inside a safe folder, yet holding sign-ins or downloads too big to call disposable.
-const NOT_SAFE: &[&str] = &[".cache/huggingface"];
+/// Inside a safe folder, yet holding sign-ins, databases or downloads too big to call disposable.
+const NOT_SAFE: &[&str] = &[".cache/huggingface", ".cache/deno", "Library/Caches/deno"];
 
 /// Shell histories often hold pasted passwords and tokens.
 const HISTORIES: &[&str] = &[".zsh_history", ".bash_history"];
