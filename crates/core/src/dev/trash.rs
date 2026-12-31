@@ -12,13 +12,14 @@ use super::temp::{
     is_session_uuid,
 };
 use super::types::{DevEnv, DevItem, DevItemKind, DevSafety, DevTrashOutcome, DevTrashRequest};
-use super::{local_models, toolchains};
+use super::{jetbrains, local_models, toolchains};
 use crate::scan::TrashOutcome;
 
 pub(crate) const CLAUDE_IN_USE_SECS: u64 = 3_600;
 const CLAUDE_RECENT_SECS: u64 = 86_400;
 const TEMP_RECENT_SECS: u64 = 600;
 const PID_REUSE_TOLERANCE_SECS: u64 = 60;
+const IDE_IN_USE: &str = "This JetBrains IDE appears to be running.";
 const AVD_IN_USE: &str = "This Android Virtual Device appears to be running (lockfile present).";
 
 /// Guard any Trash operation (including AI Advisor cards) against active or recently active
@@ -143,6 +144,9 @@ pub(crate) fn check_path_not_in_use_with(
 
     if toolchains::avd_in_use(target) || toolchains::avd_in_use(resolved) {
         return Err(AVD_IN_USE.into());
+    }
+    if jetbrains::in_use(resolved, env) {
+        return Err(IDE_IN_USE.into());
     }
 
     Ok(())
@@ -427,6 +431,9 @@ fn check_still_safe(
             if toolchains::avd_in_use(path) {
                 return Err(AVD_IN_USE.into());
             }
+            if jetbrains::in_use(path, env) {
+                return Err(IDE_IN_USE.into());
+            }
             if local_models::is_downloading(path, env.now_secs) {
                 return Err("This download changed recently and may not be finished.".into());
             }
@@ -511,7 +518,7 @@ pub(crate) fn active_claude_sessions(claude_config_dir: Option<&Path>) -> HashSe
 }
 
 #[cfg(unix)]
-fn pid_is_alive(pid: i64) -> bool {
+pub(super) fn pid_is_alive(pid: i64) -> bool {
     let Ok(pid) = i32::try_from(pid) else {
         return false;
     };
@@ -526,7 +533,7 @@ fn pid_is_alive(pid: i64) -> bool {
 }
 
 #[cfg(not(unix))]
-fn pid_is_alive(_pid: i64) -> bool {
+pub(super) fn pid_is_alive(_pid: i64) -> bool {
     true
 }
 
@@ -1013,13 +1020,16 @@ mod tests {
     }
 
     #[test]
-    fn refuses_an_unfinished_download() {
+    fn refuses_a_running_ide_and_an_unfinished_download() {
         let root =
             std::env::temp_dir().join(format!("storage-saver-trash-phase3-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
+        let ide = root.join("Library/Caches/JetBrains/RustRover2025.1");
         let model = root.join(".cache/huggingface/hub/models--org--name");
+        fs::create_dir_all(&ide).unwrap();
         fs::create_dir_all(model.join("blobs")).unwrap();
-        let reqs: Vec<_> = [&model]
+        fs::write(ide.join(".port"), b"").unwrap();
+        let reqs: Vec<_> = [&ide, &model]
             .into_iter()
             .map(|path| DevTrashRequest {
                 id: path.to_string_lossy().into_owned(),
@@ -1041,6 +1051,10 @@ mod tests {
         for outcome in trash_dev_items_with(&reqs, &env, &found(&reqs), fake_ok) {
             assert!(outcome.result.is_err(), "{outcome:?}");
         }
+        // Also when it was not found by a scan.
+        assert!(check_path_not_in_use_with(&ide, &ide, &env).is_err());
+
+        fs::remove_file(ide.join(".port")).unwrap();
         for outcome in trash_dev_items_with(&reqs, &env_at(now + 3_600), &found(&reqs), fake_ok) {
             assert!(outcome.result.is_ok(), "{outcome:?}");
         }

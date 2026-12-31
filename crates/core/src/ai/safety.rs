@@ -26,7 +26,13 @@ const SAFE_FOLDERS: &[&str] = &[
 const SAFE_CONTENTS: &[&str] = &[".cache"];
 
 /// Inside a safe folder, yet holding sign-ins, databases or downloads too big to call disposable.
-const NOT_SAFE: &[&str] = &[".cache/huggingface", ".cache/deno", "Library/Caches/deno"];
+const NOT_SAFE: &[&str] = &[
+    ".cache/huggingface",
+    ".cache/deno",
+    "Library/Caches/deno",
+    // Local History.
+    "Library/Caches/JetBrains",
+];
 
 /// Shell histories often hold pasted passwords and tokens.
 const HISTORIES: &[&str] = &[".zsh_history", ".bash_history"];

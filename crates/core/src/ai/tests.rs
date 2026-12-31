@@ -413,6 +413,7 @@ fn only_known_caches_and_logs_count_as_safe() {
         "Library/Containers/com.example.app/Data/Documents",
         ".cache/huggingface/hub",
         "Library/Caches/deno",
+        "Library/Caches/JetBrains/RustRover2025.1",
         ".m2/repository",
         ".pub-cache",
         ".pub-cache/bin",

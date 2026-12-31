@@ -1,7 +1,7 @@
 //! Xcode, Android and Flutter caches, builds and disk images.
 //!
 //! Plain caches are rows in the table shared with `caches`. Only what needs a closer look, such as
-//! whether a build is running, is handled here, along with `local_models`.
+//! whether a build is running, is handled here, along with `local_models` and `jetbrains`.
 
 use std::collections::HashSet;
 use std::fs;
@@ -13,8 +13,8 @@ use super::caches::{
     CacheClassification, CacheItem, CacheOverrides, CacheSpec, canonical_key, is_real_dir,
     is_real_file, push_cache_item,
 };
-use super::local_models;
 use super::types::{DevEnv, DevItem, DevSafety};
+use super::{jetbrains, local_models};
 
 /// A build or download with anything modified within this window is treated as in use.
 const RECENT_SECS: u64 = 600;
@@ -142,7 +142,7 @@ pub(super) fn cache_specs(env: &DevEnv, overrides: &CacheOverrides) -> Vec<Cache
     specs
 }
 
-/// Xcode builds and archives, Android emulator images, and downloaded models.
+/// Xcode builds and archives, Android emulator images, downloaded models and JetBrains caches.
 pub(crate) fn detect_toolchains_with(
     env: &DevEnv,
     overrides: &CacheOverrides,
@@ -205,6 +205,7 @@ pub(crate) fn detect_toolchains_with(
     }
 
     found.extend(local_models::detect(env, overrides, cancel));
+    found.extend(jetbrains::detect(env));
 
     let mut seen = HashSet::new();
     let mut items = Vec::new();
@@ -247,7 +248,7 @@ pub(super) fn classify_toolchain_path(
             return answer("android", safety, explanation);
         }
     }
-    local_models::classify(&key, env, overrides)
+    local_models::classify(&key, env, overrides).or_else(|| jetbrains::classify(&key, env))
 }
 
 const ARCHIVE: &str = "Xcode release archive with its debug symbols. Not rebuilt automatically, and needed to read crash reports from that release.";

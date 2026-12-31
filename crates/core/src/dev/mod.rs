@@ -4,6 +4,7 @@ mod ai_tools;
 mod caches;
 mod docker;
 mod explain;
+mod jetbrains;
 mod local_models;
 mod projects;
 mod sizing;

@@ -14,7 +14,7 @@ use super::types::{
     DevEnv, DevEvidence, DevGroup, DevItem, DevItemKind, DevSafety, ReclaimableSize,
 };
 use super::versions;
-use super::{local_models, toolchains};
+use super::{jetbrains, local_models, toolchains};
 
 const VALIDATOR_SCAN_LIMIT: usize = 256;
 const MARKER_READ_LIMIT: u64 = 512;
@@ -211,17 +211,23 @@ pub(super) fn classify_cache_path(
                 continue;
             }
             // A broad folder is only as safe as what is in it.
-            let review = specs.iter().find(|spec| {
-                spec.review
-                    && spec.candidates.iter().any(|candidate| {
-                        is_real_dir(candidate) && canonical_key(candidate).starts_with(&key)
-                    })
-            });
+            let holds = |dirs: &[PathBuf]| {
+                dirs.iter()
+                    .any(|dir| is_real_dir(dir) && canonical_key(dir).starts_with(&key))
+            };
+            let review = specs
+                .iter()
+                .find(|spec| spec.review && holds(&spec.candidates))
+                .map(|spec| (spec.title, spec.explanation))
+                .or_else(|| {
+                    holds(&jetbrains::roots(env))
+                        .then_some(("JetBrains caches", jetbrains::EXPLANATION))
+                });
             return Some(match review {
-                Some(spec) => CacheClassification {
+                Some((title, explanation)) => CacheClassification {
                     safety: DevSafety::Review,
                     owner: None,
-                    reason: format!("Contains the {}. {}", spec.title, spec.explanation),
+                    reason: format!("Contains the {title}. {explanation}"),
                     command: None,
                 },
                 None => CacheClassification {
