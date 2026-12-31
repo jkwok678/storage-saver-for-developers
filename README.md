@@ -137,3 +137,7 @@ cannot be undone.
 Storage Saver is provided as is, without warranty of any kind. You are responsible for what you
 delete, and to the extent the law allows, its authors are not liable for lost data or any other damage
 from using it.
+
+## License
+
+Storage Saver is licensed under the [Apache License 2.0](LICENSE).
