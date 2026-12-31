@@ -6,7 +6,7 @@ use std::path::{Component, Path};
 use std::time::UNIX_EPOCH;
 
 use super::caches::holds_deno_storage;
-use super::projects::artifact_proof_holds;
+use super::projects::{artifact_proof_holds, evaluate_artifact_path};
 use super::temp::{
     canonical_key, claude_temp_roots, inspect_tree, is_rebuildable_dir, is_safe_temp_cache,
     is_session_uuid,
@@ -402,10 +402,24 @@ fn check_still_safe(
             }
         }
         DevItemKind::ProjectArtifact => {
-            if !artifact_proof_holds(path) && !is_claude_rebuildable_artifact(path, env) {
-                return Err(
-                    "The project files that identified this as build output are gone.".into(),
-                );
+            if !is_claude_rebuildable_artifact(path, env) {
+                if !artifact_proof_holds(path) {
+                    return Err(
+                        "The project files that identified this as build output are gone.".into(),
+                    );
+                }
+                if let Some(eval) = evaluate_artifact_path(path, env) {
+                    if eval.in_use {
+                        return Err(
+                            "This folder changed just now and may still be installing.".into()
+                        );
+                    }
+                    if item.safety == DevSafety::Safe && eval.safety != DevSafety::Safe {
+                        return Err(
+                            "This folder may no longer be safe to remove. Scan again.".into()
+                        );
+                    }
+                }
             }
             let resolved = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
             check_path_not_in_use_with(path, &resolved, env)?;
@@ -713,6 +727,58 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checks_project_folders_again_before_moving_them() {
+        let root =
+            std::env::temp_dir().join(format!("storage-saver-trash-again-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let modules = root.join("node_modules");
+        let dist = root.join("dist");
+        for dir in [&modules, &dist] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        for file in ["package.json", "package-lock.json"] {
+            fs::write(root.join(file), "").unwrap();
+        }
+        let reqs: Vec<_> = [&modules, &dist]
+            .into_iter()
+            .map(|path| DevTrashRequest {
+                id: path.to_string_lossy().into_owned(),
+                path: path.to_string_lossy().into_owned(),
+                kind: DevItemKind::ProjectArtifact,
+            })
+            .collect();
+        let now = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let found = found(&reqs);
+        let found_safe = |id: &str| {
+            found(id).map(|item| DevItem {
+                safety: DevSafety::Safe,
+                ..item
+            })
+        };
+        let results = |now| {
+            trash_dev_items_with(&reqs, &test_env(None, now), &found_safe, fake_ok)
+                .into_iter()
+                .map(|outcome| outcome.result.map(|_| ()))
+                .collect::<Vec<_>>()
+        };
+
+        let during_install = results(now);
+        let error = during_install[0].as_ref().unwrap_err();
+        assert!(error.contains("still be installing"), "{error}");
+        // Later, the lockfile still vouches for node_modules. Git does not ignore dist, so
+        // it is not the safe item the scan found.
+        let later = results(now + 3600);
+        assert!(later[0].is_ok(), "{later:?}");
+        let error = later[1].as_ref().unwrap_err();
+        assert!(error.contains("Scan again"), "{error}");
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

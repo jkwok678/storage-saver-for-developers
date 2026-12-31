@@ -262,7 +262,9 @@ fn explain_claude_temp_session(
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let is_rebuildable = !is_symlink
             && path.is_dir()
-            && (is_rebuildable_dir(name, path) || evaluate_artifact_path(path, env).is_some());
+            && (is_rebuildable_dir(name, path)
+                || evaluate_artifact_path(path, env)
+                    .is_some_and(|eval| eval.safety == DevSafety::Safe));
         let allocated_bytes = measure_allocated(path, is_symlink);
         if is_rebuildable {
             let kind = if matches!(name, "node_modules" | ".venv" | "venv") {
@@ -1844,6 +1846,13 @@ mod tests {
         assert_eq!(child_nm.verdict, "safe");
         assert_eq!(child_nm.kind, "deps");
         assert_eq!(child_nm.owner.as_deref(), Some("claude"));
+
+        // Build output that needs a look elsewhere is not safe just for being in a session.
+        let app = loose_nm.parent().unwrap();
+        fs::write(app.join("package.json"), "{}").unwrap();
+        fs::create_dir_all(app.join("dist")).unwrap();
+        let child_dist = explain_path_with(&app.join("dist"), &env, &cfg);
+        assert_eq!(child_dist.verdict, "review");
 
         let active = explain_path_with(&active_dir, &env, &cfg);
         assert_eq!(active.verdict, "in_use");
