@@ -1,7 +1,7 @@
 //! Xcode, Android and Flutter caches, builds and disk images.
 //!
 //! Plain caches are rows in the table shared with `caches`. Only what needs a closer look, such as
-//! whether a build is running, is handled here.
+//! whether a build is running, is handled here, along with `local_models`.
 
 use std::collections::HashSet;
 use std::fs;
@@ -13,10 +13,11 @@ use super::caches::{
     CacheClassification, CacheItem, CacheOverrides, CacheSpec, canonical_key, is_real_dir,
     is_real_file, push_cache_item,
 };
+use super::local_models;
 use super::types::{DevEnv, DevItem, DevSafety};
 
-/// A build folder with anything modified within this window is treated as in use.
-const BUILD_IN_USE_SECS: u64 = 600;
+/// A build or download with anything modified within this window is treated as in use.
+const RECENT_SECS: u64 = 600;
 
 const DEVICE_SUPPORT: &str =
     "Debug symbols copied from your devices. Xcode copies them again when a device reconnects.";
@@ -141,7 +142,7 @@ pub(super) fn cache_specs(env: &DevEnv, overrides: &CacheOverrides) -> Vec<Cache
     specs
 }
 
-/// Xcode builds and archives, and Android emulator images.
+/// Xcode builds and archives, Android emulator images, and downloaded models.
 pub(crate) fn detect_toolchains_with(
     env: &DevEnv,
     overrides: &CacheOverrides,
@@ -203,6 +204,8 @@ pub(crate) fn detect_toolchains_with(
         }
     }
 
+    found.extend(local_models::detect(env, overrides, cancel));
+
     let mut seen = HashSet::new();
     let mut items = Vec::new();
     for item in found {
@@ -244,7 +247,7 @@ pub(super) fn classify_toolchain_path(
             return answer("android", safety, explanation);
         }
     }
-    None
+    local_models::classify(&key, env, overrides)
 }
 
 const ARCHIVE: &str = "Xcode release archive with its debug symbols. Not rebuilt automatically, and needed to read crash reports from that release.";
@@ -301,12 +304,16 @@ pub(super) fn avd_in_use(dir: &Path) -> bool {
 
 /// Whether anything in `path`, however deep, changed within the in-use window. A build writes far
 /// below its folder without touching the dates above. What cannot be read counts as recent.
-fn recently_modified(path: &Path, now_secs: u64, cancel: &(dyn Fn() -> bool + Sync)) -> bool {
+pub(super) fn recently_modified(
+    path: &Path,
+    now_secs: u64,
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> bool {
     let recent = |meta: &fs::Metadata| {
         meta.modified()
             .ok()
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .is_none_or(|time| now_secs.saturating_sub(time.as_secs()) < BUILD_IN_USE_SECS)
+            .is_none_or(|time| now_secs.saturating_sub(time.as_secs()) < RECENT_SECS)
     };
     let Ok(meta) = fs::symlink_metadata(path) else {
         return true;
@@ -355,7 +362,7 @@ fn archives_root(env: &DevEnv) -> Option<PathBuf> {
 }
 
 /// The entries of `root` that `key` stands for: all of them for `root` itself, or the one it is in.
-fn entries_covered(root: &Path, key: &Path) -> Option<Vec<PathBuf>> {
+pub(super) fn entries_covered(root: &Path, key: &Path) -> Option<Vec<PathBuf>> {
     let rel = key.strip_prefix(canonical_key(root)).ok()?;
     Some(match rel.components().next() {
         Some(first) => vec![root.join(first)],
@@ -457,7 +464,7 @@ fn has_suffix(name: &str, suffix: &str) -> bool {
     strip_suffix(name, suffix).is_some()
 }
 
-fn real_subdirs(dir: &Path) -> Vec<(PathBuf, String)> {
+pub(super) fn real_subdirs(dir: &Path) -> Vec<(PathBuf, String)> {
     if !is_real_dir(dir) {
         return Vec::new();
     }
@@ -473,12 +480,12 @@ fn real_subdirs(dir: &Path) -> Vec<(PathBuf, String)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::dev::caches::detect_caches_with;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    fn make_temp_dir(label: &str) -> PathBuf {
+    pub(in crate::dev) fn make_temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -494,7 +501,7 @@ mod tests {
     }
 
     /// An hour from now, so that what a test creates is no longer recent.
-    fn later() -> u64 {
+    pub(in crate::dev) fn later() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -502,7 +509,7 @@ mod tests {
             + 3_600
     }
 
-    fn test_env(home: &Path, now_secs: u64) -> DevEnv {
+    pub(in crate::dev) fn test_env(home: &Path, now_secs: u64) -> DevEnv {
         DevEnv {
             home: Some(home.to_path_buf()),
             temp_dir: None,
@@ -520,7 +527,7 @@ mod tests {
     }
 
     /// Everything both detectors find, checked against what `explain` says about it.
-    fn detect(env: &DevEnv, overrides: &CacheOverrides) -> Vec<DevItem> {
+    pub(in crate::dev) fn detect(env: &DevEnv, overrides: &CacheOverrides) -> Vec<DevItem> {
         let mut items = detect_toolchains_with(env, overrides, &|| false);
         items.extend(detect_caches_with(env, overrides));
         for item in &items {
@@ -541,7 +548,7 @@ mod tests {
         items
     }
 
-    fn safety(items: &[DevItem], title: &str) -> DevSafety {
+    pub(in crate::dev) fn safety(items: &[DevItem], title: &str) -> DevSafety {
         items
             .iter()
             .find(|item| item.title == title)

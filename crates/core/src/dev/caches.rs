@@ -10,11 +10,11 @@ use std::time::UNIX_EPOCH;
 use crate::platform;
 use crate::scan;
 
-use super::toolchains;
 use super::types::{
     DevEnv, DevEvidence, DevGroup, DevItem, DevItemKind, DevSafety, ReclaimableSize,
 };
 use super::versions;
+use super::{local_models, toolchains};
 
 const VALIDATOR_SCAN_LIMIT: usize = 256;
 const MARKER_READ_LIMIT: u64 = 512;
@@ -49,6 +49,9 @@ pub(crate) struct CacheOverrides {
     pub(crate) cypress_cache_folder: Option<PathBuf>,
     pub(crate) android_user_home: Option<PathBuf>,
     pub(crate) pub_cache: Option<PathBuf>,
+    pub(crate) hf_home: Option<PathBuf>,
+    pub(crate) hf_hub_cache: Option<PathBuf>,
+    pub(crate) ollama_models: Option<PathBuf>,
 }
 
 impl CacheOverrides {
@@ -73,6 +76,9 @@ impl CacheOverrides {
             cypress_cache_folder: env_path("CYPRESS_CACHE_FOLDER"),
             android_user_home: env_path("ANDROID_USER_HOME"),
             pub_cache: env_path("PUB_CACHE"),
+            hf_home: env_path("HF_HOME"),
+            hf_hub_cache: env_path("HF_HUB_CACHE").or_else(|| env_path("HUGGINGFACE_HUB_CACHE")),
+            ollama_models: env_path("OLLAMA_MODELS"),
         }
     }
 }
@@ -91,7 +97,7 @@ pub(crate) fn detect_caches_with(env: &DevEnv, overrides: &CacheOverrides) -> Ve
                     subtitle: spec.subtitle.into(),
                     explanation: spec.explanation,
                     safety,
-                    command: spec.command,
+                    command: spec.command.map(str::to_owned),
                     owner: spec.owner,
                 },
                 &mut seen,
@@ -759,6 +765,7 @@ fn cache_specs(env: &DevEnv, overrides: &CacheOverrides) -> Vec<CacheSpec> {
     });
 
     specs.extend(toolchains::cache_specs(env, overrides));
+    specs.extend(local_models::cache_specs(env, overrides));
     specs
 }
 
@@ -1266,7 +1273,7 @@ pub(super) struct CacheItem {
     pub(super) subtitle: String,
     pub(super) explanation: &'static str,
     pub(super) safety: DevSafety,
-    pub(super) command: Option<&'static str>,
+    pub(super) command: Option<String>,
     pub(super) owner: Option<&'static str>,
 }
 
@@ -1282,14 +1289,17 @@ pub(super) fn push_cache_item(
     let path = cache.path.to_string_lossy().into_owned();
     items.push(DevItem {
         id: path.clone(),
-        group: DevGroup::PackageCaches,
+        group: match cache.owner {
+            Some("huggingface" | "ollama") => DevGroup::AiTools,
+            _ => DevGroup::PackageCaches,
+        },
         kind: DevItemKind::PackageCache,
         title: cache.title,
         subtitle: cache.subtitle,
         explanation: cache.explanation.into(),
         path: Some(path),
         safety: cache.safety,
-        command: cache.command.map(str::to_owned),
+        command: cache.command,
         allocated_bytes: scan::stored_size(&cache.path),
         reclaimable: if cache.safety.selectable() {
             ReclaimableSize::Measuring

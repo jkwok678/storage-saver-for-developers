@@ -11,8 +11,8 @@ use super::temp::{
     canonical_key, claude_temp_roots, inspect_tree, is_rebuildable_dir, is_safe_temp_cache,
     is_session_uuid,
 };
-use super::toolchains;
 use super::types::{DevEnv, DevItem, DevItemKind, DevSafety, DevTrashOutcome, DevTrashRequest};
+use super::{local_models, toolchains};
 use crate::scan::TrashOutcome;
 
 pub(crate) const CLAUDE_IN_USE_SECS: u64 = 3_600;
@@ -426,6 +426,9 @@ fn check_still_safe(
             }
             if toolchains::avd_in_use(path) {
                 return Err(AVD_IN_USE.into());
+            }
+            if local_models::is_downloading(path, env.now_secs) {
+                return Err("This download changed recently and may not be finished.".into());
             }
             if item.safety == DevSafety::Safe && holds_deno_storage(path) {
                 return Err("This cache now holds Deno databases. Scan again.".into());
@@ -1005,6 +1008,42 @@ mod tests {
         assert!(result().is_ok());
         fs::create_dir_all(root.join("location_data").join("0a1b")).unwrap();
         assert!(result().is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refuses_an_unfinished_download() {
+        let root =
+            std::env::temp_dir().join(format!("storage-saver-trash-phase3-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let model = root.join(".cache/huggingface/hub/models--org--name");
+        fs::create_dir_all(model.join("blobs")).unwrap();
+        let reqs: Vec<_> = [&model]
+            .into_iter()
+            .map(|path| DevTrashRequest {
+                id: path.to_string_lossy().into_owned(),
+                path: path.to_string_lossy().into_owned(),
+                kind: DevItemKind::PackageCache,
+            })
+            .collect();
+        let now = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let env_at = |now| {
+            let mut env = test_env(None, now);
+            env.home = Some(root.clone());
+            env
+        };
+
+        let env = env_at(now);
+        for outcome in trash_dev_items_with(&reqs, &env, &found(&reqs), fake_ok) {
+            assert!(outcome.result.is_err(), "{outcome:?}");
+        }
+        for outcome in trash_dev_items_with(&reqs, &env_at(now + 3_600), &found(&reqs), fake_ok) {
+            assert!(outcome.result.is_ok(), "{outcome:?}");
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

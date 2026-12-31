@@ -367,7 +367,10 @@ fn credentials_cannot_be_trashed() {
 
 #[test]
 fn holds_credentials_under_blocks_ancestors_descendants_and_env_overrides() {
-    use super::trash::{android_credential_paths, extra_credential_paths, holds_credentials_under};
+    use super::trash::{
+        android_credential_paths, extra_credential_paths, hf_credential_paths,
+        holds_credentials_under,
+    };
 
     let home = if cfg!(windows) {
         PathBuf::from("C:\\Users\\me")
@@ -396,7 +399,9 @@ fn holds_credentials_under_blocks_ancestors_descendants_and_env_overrides() {
     };
     let mut extra =
         extra_credential_paths(Some(&custom_codex), Some(&custom_claude), Some(&custom_pi));
-    extra.extend(android_credential_paths(Some(&custom_android)));
+    extra.extend(android_credential_paths(&custom_android));
+    let custom_hf = custom_android.with_file_name("custom-hf");
+    extra.extend(hf_credential_paths(&custom_hf));
 
     // Ancestors and protected AI/tool directories under home
     for rel in [
@@ -414,6 +419,8 @@ fn holds_credentials_under_blocks_ancestors_descendants_and_env_overrides() {
         ".pi",
         ".pi/agent",
         ".android",
+        ".ollama",
+        ".cache/huggingface",
     ] {
         assert!(
             holds_credentials_under(&home.join(rel), Some(&home), &extra),
@@ -440,6 +447,9 @@ fn holds_credentials_under_blocks_ancestors_descendants_and_env_overrides() {
         ".android/debug.keystore",
         ".android/adbkey",
         ".android/adbkey.pub",
+        ".ollama/id_ed25519",
+        ".cache/huggingface/token",
+        ".cache/huggingface/stored_tokens",
     ] {
         assert!(
             holds_credentials_under(&home.join(rel), Some(&home), &extra),
@@ -460,6 +470,8 @@ fn holds_credentials_under_blocks_ancestors_descendants_and_env_overrides() {
         custom_android.clone(),
         custom_android.join("debug.keystore"),
         custom_android.join("adbkey"),
+        custom_hf.clone(),
+        custom_hf.join("token"),
     ] {
         assert!(
             holds_credentials_under(&path, Some(&home), &extra),
@@ -482,6 +494,9 @@ fn holds_credentials_under_blocks_ancestors_descendants_and_env_overrides() {
         home.join(".android/cache"),
         home.join(".android/avd/Pixel_8.avd"),
         custom_android.join("cache"),
+        home.join(".ollama/models"),
+        home.join(".cache/huggingface/hub/models--org--name"),
+        custom_hf.join("hub"),
     ] {
         assert!(
             !holds_credentials_under(&path, Some(&home), &extra),

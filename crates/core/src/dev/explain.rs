@@ -1626,6 +1626,12 @@ fn infer_protected_owner(path: &Path, resolved: &Path, env: &DevEnv) -> Option<&
         if s.contains("/.android/") || s.ends_with("/.android") {
             return Some("android");
         }
+        if s.contains("/.ollama/") || s.ends_with("/.ollama") {
+            return Some("ollama");
+        }
+        if s.contains("/huggingface/") || s.ends_with("/huggingface") {
+            return Some("huggingface");
+        }
     }
     Some("system")
 }

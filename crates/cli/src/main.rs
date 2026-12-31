@@ -33,6 +33,8 @@ const VALID_TOOLS: &[&str] = &[
     "xcode",
     "android",
     "flutter",
+    "huggingface",
+    "ollama",
     "project",
     "system",
 ];
@@ -508,6 +510,8 @@ fn normalize_owner(raw: &str) -> Option<&'static str> {
         "xcode" => Some("xcode"),
         "android" => Some("android"),
         "flutter" => Some("flutter"),
+        "huggingface" => Some("huggingface"),
+        "ollama" => Some("ollama"),
         "project" => Some("project"),
         "system" => Some("system"),
         _ => None,
