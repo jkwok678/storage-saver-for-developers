@@ -10,6 +10,7 @@ use std::time::UNIX_EPOCH;
 use crate::platform;
 use crate::scan;
 
+use super::toolchains;
 use super::types::{
     DevEnv, DevEvidence, DevGroup, DevItem, DevItemKind, DevSafety, ReclaimableSize,
 };
@@ -46,6 +47,8 @@ pub(crate) struct CacheOverrides {
     pub(crate) deno_dir: Option<PathBuf>,
     pub(crate) playwright_browsers_path: Option<PathBuf>,
     pub(crate) cypress_cache_folder: Option<PathBuf>,
+    pub(crate) android_user_home: Option<PathBuf>,
+    pub(crate) pub_cache: Option<PathBuf>,
 }
 
 impl CacheOverrides {
@@ -68,6 +71,8 @@ impl CacheOverrides {
             deno_dir: env_path("DENO_DIR"),
             playwright_browsers_path: env_path("PLAYWRIGHT_BROWSERS_PATH"),
             cypress_cache_folder: env_path("CYPRESS_CACHE_FOLDER"),
+            android_user_home: env_path("ANDROID_USER_HOME"),
+            pub_cache: env_path("PUB_CACHE"),
         }
     }
 }
@@ -184,10 +189,6 @@ pub(super) fn classify_cache_path(
             (
                 &[".npm"],
                 "npm cache; packages are downloaded again when needed",
-            ),
-            (
-                &["Library", "Developer", "Xcode", "DerivedData"],
-                "Xcode derived build data; rebuilt automatically on next build",
             ),
             (
                 &["Library", "Caches"],
@@ -757,6 +758,7 @@ fn cache_specs(env: &DevEnv, overrides: &CacheOverrides) -> Vec<CacheSpec> {
         ..CacheSpec::default()
     });
 
+    specs.extend(toolchains::cache_specs(env, overrides));
     specs
 }
 

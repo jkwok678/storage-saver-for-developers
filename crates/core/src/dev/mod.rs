@@ -7,6 +7,7 @@ mod explain;
 mod projects;
 mod sizing;
 mod temp;
+mod toolchains;
 mod trash;
 mod types;
 mod versions;
@@ -134,10 +135,11 @@ pub(crate) fn scan_developer_with(
         discovered().clear();
     }
 
-    let detectors: [Box<dyn Fn() -> Vec<DevItem>>; 4] = [
+    let detectors: [Box<dyn Fn() -> Vec<DevItem>>; 5] = [
         Box::new(|| temp::detect_temp(env, config, &cancelled)),
         Box::new(|| projects::detect_projects(env, config, &cancelled)),
         Box::new(|| caches::detect_caches_with(env, cache_overrides)),
+        Box::new(|| toolchains::detect_toolchains_with(env, cache_overrides, &cancelled)),
         Box::new(|| ai_tools::detect_ai_tools(env, config)),
     ];
 

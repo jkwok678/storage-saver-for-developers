@@ -17,6 +17,8 @@ const SAFE_FOLDERS: &[&str] = &[
     ".bun/install/cache",
     ".yarn/berry/cache",
     ".nuget/packages",
+    ".pub-cache/hosted",
+    ".pub-cache/git",
     "go/pkg/mod",
 ];
 
@@ -78,6 +80,9 @@ const PRIVATE_PATTERNS: &[&str] = &[
     "storage-saver-*/**",
     "*.pem",
     "*.key",
+    "*.keystore",
+    "adbkey",
+    "adbkey.pub",
     "id_rsa*",
     "id_ed25519*",
     "auth.json",

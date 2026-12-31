@@ -53,7 +53,7 @@ Options:
 - `--json`: emit pretty-printed JSON.
 - `--merged`: only show items whose `evidence.merged_into` is set or `evidence.upstream_gone` is `true`.
 - `--kind <KIND>`: `worktree`, `deps`, `build`, `scratch`, `cache`, `history`, `temp`, `protected`.
-- `--tool <TOOL>`: `claude`, `codex`, `antigravity`, `opencode`, `cursor`, `t3`, `pi`, `project`, `system`.
+- `--tool <TOOL>`: `claude`, `codex`, `antigravity`, `opencode`, `cursor`, `t3`, `pi`, `xcode`, `android`, `flutter`, `project`, `system`.
 - `--root <DIR>`: add an extra project root to scan (repeatable).
 - `--old-session-days <N>`: override age threshold for old sessions (default: `30`).
 - `--min-bytes <N>`: override minimum size in bytes for temp entries (default: `1048576` / 1 MiB).
@@ -80,7 +80,7 @@ storage-saver explain ~/.codex/worktrees/my-feature --json
 | `exists` | `bool` | Whether the path exists on disk. |
 | `verdict` | `string` | Safety verdict: `safe`, `review`, `command`, `in_use`, or `keep`. |
 | `kind` | `string` | Category slug: `worktree`, `deps`, `build`, `scratch`, `cache`, `history`, `temp`, `protected`, or `unknown`. |
-| `owner` | `string?` | Tool or area that owns the path (`claude`, `codex`, `antigravity`, `opencode`, `cursor`, `t3`, `pi`, `project`, `system`). |
+| `owner` | `string?` | Tool or area that owns the path (`claude`, `codex`, `antigravity`, `opencode`, `cursor`, `t3`, `pi`, `xcode`, `android`, `flutter`, `project`, `system`). |
 | `project` | `string?` | Associated project name or decoded path label, if known. |
 | `project_exists` | `bool?` | Whether the associated project or main repo still exists. |
 | `state` | `string?` | Lifecycle state when known (for example `running`, `recent`, `resumable`, `orphaned`, `locked`). |

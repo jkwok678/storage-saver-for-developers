@@ -367,7 +367,7 @@ fn credentials_cannot_be_trashed() {
 
 #[test]
 fn holds_credentials_under_blocks_ancestors_descendants_and_env_overrides() {
-    use super::trash::{extra_credential_paths, holds_credentials_under};
+    use super::trash::{android_credential_paths, extra_credential_paths, holds_credentials_under};
 
     let home = if cfg!(windows) {
         PathBuf::from("C:\\Users\\me")
@@ -389,7 +389,14 @@ fn holds_credentials_under_blocks_ancestors_descendants_and_env_overrides() {
     } else {
         PathBuf::from("/opt/custom-pi")
     };
-    let extra = extra_credential_paths(Some(&custom_codex), Some(&custom_claude), Some(&custom_pi));
+    let custom_android = if cfg!(windows) {
+        PathBuf::from("C:\\custom\\android")
+    } else {
+        PathBuf::from("/opt/custom-android")
+    };
+    let mut extra =
+        extra_credential_paths(Some(&custom_codex), Some(&custom_claude), Some(&custom_pi));
+    extra.extend(android_credential_paths(Some(&custom_android)));
 
     // Ancestors and protected AI/tool directories under home
     for rel in [
@@ -406,6 +413,7 @@ fn holds_credentials_under_blocks_ancestors_descendants_and_env_overrides() {
         ".gemini",
         ".pi",
         ".pi/agent",
+        ".android",
     ] {
         assert!(
             holds_credentials_under(&home.join(rel), Some(&home), &extra),
@@ -429,6 +437,9 @@ fn holds_credentials_under_blocks_ancestors_descendants_and_env_overrides() {
         ".t3/userdata/secrets/token",
         ".local/share/opencode/auth.json",
         ".docker/config.json",
+        ".android/debug.keystore",
+        ".android/adbkey",
+        ".android/adbkey.pub",
     ] {
         assert!(
             holds_credentials_under(&home.join(rel), Some(&home), &extra),
@@ -446,6 +457,9 @@ fn holds_credentials_under_blocks_ancestors_descendants_and_env_overrides() {
         custom_claude.join("plugins/foo"),
         custom_pi.clone(),
         custom_pi.join("auth.json"),
+        custom_android.clone(),
+        custom_android.join("debug.keystore"),
+        custom_android.join("adbkey"),
     ] {
         assert!(
             holds_credentials_under(&path, Some(&home), &extra),
@@ -464,6 +478,10 @@ fn holds_credentials_under_blocks_ancestors_descendants_and_env_overrides() {
         custom_codex.with_file_name("custom-codex-old"),
         custom_codex.join(".tmp"),
         custom_claude.join("projects/proj/old.jsonl"),
+        home.join(".android/build-cache"),
+        home.join(".android/cache"),
+        home.join(".android/avd/Pixel_8.avd"),
+        custom_android.join("cache"),
     ] {
         assert!(
             !holds_credentials_under(&path, Some(&home), &extra),

@@ -30,6 +30,9 @@ const VALID_TOOLS: &[&str] = &[
     "cursor",
     "t3",
     "pi",
+    "xcode",
+    "android",
+    "flutter",
     "project",
     "system",
 ];
@@ -502,6 +505,9 @@ fn normalize_owner(raw: &str) -> Option<&'static str> {
         "cursor" => Some("cursor"),
         "t3" => Some("t3"),
         "pi" => Some("pi"),
+        "xcode" => Some("xcode"),
+        "android" => Some("android"),
+        "flutter" => Some("flutter"),
         "project" => Some("project"),
         "system" => Some("system"),
         _ => None,
@@ -949,6 +955,15 @@ mod tests {
 
         let err = parse_args(&os_args(&["scan", "--old-session-days", "abc"])).unwrap_err();
         assert!(err.contains("Invalid value for --old-session-days"));
+
+        let mobile = parse_args(&os_args(&["scan", "--tool", "xcode,android,flutter"])).unwrap();
+        assert_eq!(
+            mobile,
+            Command::Scan(ScanArgs {
+                tools: vec!["xcode".into(), "android".into(), "flutter".into()],
+                ..ScanArgs::default()
+            })
+        );
 
         let err = parse_args(&os_args(&["scan", "--min-bytes", "-1"])).unwrap_err();
         assert!(err.contains("Invalid value for --min-bytes"));

@@ -401,6 +401,7 @@ fn only_known_caches_and_logs_count_as_safe() {
         ".cargo/git",
         ".rustup/downloads",
         ".nuget/packages",
+        ".pub-cache/hosted",
         "Library/Containers/com.example.app/Data/Library/Caches/images",
     ] {
         assert!(safe(rel), "{rel}");
@@ -413,6 +414,8 @@ fn only_known_caches_and_logs_count_as_safe() {
         ".cache/huggingface/hub",
         "Library/Caches/deno",
         ".m2/repository",
+        ".pub-cache",
+        ".pub-cache/bin",
         ".rustup/toolchains/stable",
         ".ssh",
         "Documents/taxes.pdf",

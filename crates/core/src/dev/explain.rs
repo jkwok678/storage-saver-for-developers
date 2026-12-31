@@ -16,6 +16,7 @@ use super::temp::{
     format_original_files_reason, inspect_tree, is_rebuildable_dir, is_safe_temp_cache,
     is_session_uuid, summarize_standalone_git_repo,
 };
+use super::toolchains::classify_toolchain_path;
 use super::trash::{CLAUDE_IN_USE_SECS, active_claude_sessions, check_path_not_in_use_with};
 use super::types::{DevEnv, DevSafety, DevScanConfig, PathExplanation};
 
@@ -1551,7 +1552,8 @@ fn explain_known_cache(
     cache_overrides: &CacheOverrides,
     is_symlink: bool,
 ) -> Option<PathExplanation> {
-    let classification = classify_cache_path(resolved, env, cache_overrides)?;
+    let classification = classify_toolchain_path(resolved, env, cache_overrides)
+        .or_else(|| classify_cache_path(resolved, env, cache_overrides))?;
     let allocated_bytes = measure_allocated(path, is_symlink);
     let rebuildable_bytes = if classification.safety == DevSafety::Safe {
         allocated_bytes.unwrap_or(0)
@@ -1620,6 +1622,9 @@ fn infer_protected_owner(path: &Path, resolved: &Path, env: &DevEnv) -> Option<&
         }
         if s.contains("/.pi/") || s.ends_with("/.pi") {
             return Some("pi");
+        }
+        if s.contains("/.android/") || s.ends_with("/.android") {
+            return Some("android");
         }
     }
     Some("system")

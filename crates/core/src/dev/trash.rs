@@ -11,6 +11,7 @@ use super::temp::{
     canonical_key, claude_temp_roots, inspect_tree, is_rebuildable_dir, is_safe_temp_cache,
     is_session_uuid,
 };
+use super::toolchains;
 use super::types::{DevEnv, DevItem, DevItemKind, DevSafety, DevTrashOutcome, DevTrashRequest};
 use crate::scan::TrashOutcome;
 
@@ -18,6 +19,7 @@ pub(crate) const CLAUDE_IN_USE_SECS: u64 = 3_600;
 const CLAUDE_RECENT_SECS: u64 = 86_400;
 const TEMP_RECENT_SECS: u64 = 600;
 const PID_REUSE_TOLERANCE_SECS: u64 = 60;
+const AVD_IN_USE: &str = "This Android Virtual Device appears to be running (lockfile present).";
 
 /// Guard any Trash operation (including AI Advisor cards) against active or recently active
 /// Claude Code sessions and their transcripts.
@@ -137,6 +139,10 @@ pub(crate) fn check_path_not_in_use_with(
                 }
             }
         }
+    }
+
+    if toolchains::avd_in_use(target) || toolchains::avd_in_use(resolved) {
+        return Err(AVD_IN_USE.into());
     }
 
     Ok(())
@@ -412,6 +418,15 @@ fn check_still_safe(
             }
         }
         DevItemKind::PackageCache => {
+            if toolchains::derived_data_in_use(path, env) {
+                return Err(
+                    "This Xcode DerivedData folder changed recently and may still be in use."
+                        .into(),
+                );
+            }
+            if toolchains::avd_in_use(path) {
+                return Err(AVD_IN_USE.into());
+            }
             if item.safety == DevSafety::Safe && holds_deno_storage(path) {
                 return Err("This cache now holds Deno databases. Scan again.".into());
             }
@@ -890,6 +905,78 @@ mod tests {
         assert!(active.contains("sess-reused"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refuses_recent_xcode_derived_data_and_locked_android_avd() {
+        let root = std::env::temp_dir().join(format!(
+            "storage-saver-trash-toolchains-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let derived_proj = root.join("Library/Developer/Xcode/DerivedData/MyApp-abc");
+        let avd_dir = root.join(".android/avd/Pixel_8.avd");
+        let objects = derived_proj.join("Build/Intermediates.noindex/App.build/Objects");
+        fs::create_dir_all(&objects).unwrap();
+        fs::write(objects.join("main.o"), b"o").unwrap();
+        fs::create_dir_all(&avd_dir).unwrap();
+        fs::write(avd_dir.join("config.ini"), b"avd.ini.encoding=UTF-8\n").unwrap();
+        fs::write(avd_dir.join("hardware-qemu.ini.lock"), b"42").unwrap();
+
+        let now = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut live_env = test_env(None, now);
+        live_env.home = Some(root.clone());
+
+        let reqs = vec![
+            DevTrashRequest {
+                id: "derived".into(),
+                path: derived_proj.to_string_lossy().into_owned(),
+                kind: DevItemKind::PackageCache,
+            },
+            DevTrashRequest {
+                id: "avd".into(),
+                path: avd_dir.to_string_lossy().into_owned(),
+                kind: DevItemKind::PackageCache,
+            },
+        ];
+
+        // Fresh DerivedData and locked AVD must both be refused.
+        let blocked = trash_dev_items_with(&reqs, &live_env, &found(&reqs), fake_ok);
+        assert!(blocked[0].result.is_err(), "{:?}", blocked[0].result);
+        assert!(blocked[1].result.is_err(), "{:?}", blocked[1].result);
+
+        // Locked AVD is also blocked by the general in-use guard.
+        let avd_resolved = dunce::canonicalize(&avd_dir).unwrap();
+        assert!(check_path_not_in_use_with(&avd_dir, &avd_resolved, &live_env).is_err());
+
+        fs::remove_file(avd_dir.join("hardware-qemu.ini.lock")).unwrap();
+        let mut stale_env = test_env(None, now + 3_600);
+        stale_env.home = Some(root.clone());
+
+        // One object file, far below folders that have not changed, is enough to refuse.
+        let object = fs::File::options()
+            .write(true)
+            .open(objects.join("main.o"))
+            .unwrap();
+        let set_modified = |secs| {
+            object
+                .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(secs))
+                .unwrap();
+        };
+        set_modified(now + 3_590);
+        let building = trash_dev_items_with(&reqs, &stale_env, &found(&reqs), fake_ok);
+        assert!(building[0].result.is_err(), "{:?}", building[0].result);
+        set_modified(now);
+
+        // Once DerivedData ages past 10 minutes and the AVD lockfile is gone, both pass.
+        let allowed = trash_dev_items_with(&reqs, &stale_env, &found(&reqs), fake_ok);
+        assert!(allowed[0].result.is_ok(), "{:?}", allowed[0].result);
+        assert!(allowed[1].result.is_ok(), "{:?}", allowed[1].result);
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
