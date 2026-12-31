@@ -74,6 +74,146 @@ pub(crate) fn detect_caches_with(env: &DevEnv, overrides: &CacheOverrides) -> Ve
     let mut seen = HashSet::new();
     let mut items = Vec::new();
 
+    for spec in cache_specs(env, overrides) {
+        emit_candidates(
+            &spec.candidates,
+            CacheMeta {
+                title: spec.title,
+                subtitle: spec.subtitle,
+                explanation: spec.explanation,
+                command: spec.command,
+            },
+            &mut seen,
+            &mut items,
+        );
+    }
+
+    emit_cypress_versions(&cypress_cache_roots(env, overrides), &mut seen, &mut items);
+
+    items
+}
+
+pub(super) struct CacheClassification {
+    pub(super) safety: DevSafety,
+    pub(super) reason: String,
+    pub(super) command: Option<String>,
+}
+
+/// Classify a resolved path against every known package, compiler, and browser cache
+/// (including validated env overrides and Cypress version retention).
+pub(super) fn classify_cache_path(
+    resolved: &Path,
+    env: &DevEnv,
+    overrides: &CacheOverrides,
+) -> Option<CacheClassification> {
+    let key = canonical_key(resolved);
+
+    // Command caches appear ahead of safe caches in `cache_specs`, so nested command caches
+    // (such as `~/Library/Caches/Homebrew`) always match before broader safe folders.
+    for spec in cache_specs(env, overrides) {
+        for candidate in &spec.candidates {
+            let target_key = canonical_key(candidate);
+            if key == target_key || key.starts_with(&target_key) {
+                let safety = if spec.command.is_some() {
+                    DevSafety::Command
+                } else {
+                    DevSafety::Safe
+                };
+                return Some(CacheClassification {
+                    safety,
+                    reason: spec.explanation.to_owned(),
+                    command: spec.command.map(str::to_owned),
+                });
+            }
+        }
+    }
+
+    // Check Cypress roots before generic `~/Library/Caches` fallback so current versions
+    // remain `Review` rather than being downgraded to a generic safe user cache.
+    for root in cypress_cache_roots(env, overrides) {
+        let root_key = canonical_key(&root);
+        if key == root_key {
+            return Some(CacheClassification {
+                safety: DevSafety::Review,
+                reason: "Cypress binary cache; older versions can be removed individually, while removing the whole folder removes the current version too.".into(),
+                command: None,
+            });
+        }
+        if key.starts_with(&root_key) {
+            for version in cypress_root_versions(&root) {
+                let ver_key = canonical_key(&version.path);
+                if key == ver_key || key.starts_with(&ver_key) {
+                    return Some(if version.superseded {
+                        CacheClassification {
+                            safety: DevSafety::Safe,
+                            reason: "Older Cypress binary; newest version is kept.".into(),
+                            command: None,
+                        }
+                    } else {
+                        CacheClassification {
+                            safety: DevSafety::Review,
+                            reason:
+                                "Current Cypress binary; re-downloaded automatically if removed."
+                                    .into(),
+                            command: None,
+                        }
+                    });
+                }
+            }
+            return Some(CacheClassification {
+                safety: DevSafety::Review,
+                reason: "Cypress binary cache; review before removing.".into(),
+                command: None,
+            });
+        }
+    }
+
+    // Broader fallback roots under `home` that `explain` has always recognized.
+    if let Some(home) = env.home.as_deref() {
+        const FALLBACK_SAFE_ROOTS: &[(&[&str], &str)] = &[
+            (
+                &[".npm"],
+                "npm cache; packages are downloaded again when needed",
+            ),
+            (
+                &["Library", "Developer", "Xcode", "DerivedData"],
+                "Xcode derived build data; rebuilt automatically on next build",
+            ),
+            (
+                &["Library", "Caches"],
+                "macOS user cache; rebuilt automatically when needed",
+            ),
+        ];
+        for (parts, reason) in FALLBACK_SAFE_ROOTS {
+            let mut target = home.to_path_buf();
+            for p in *parts {
+                target.push(p);
+            }
+            let target_key = canonical_key(&target);
+            if key == target_key || key.starts_with(&target_key) {
+                return Some(CacheClassification {
+                    safety: DevSafety::Safe,
+                    reason: (*reason).to_owned(),
+                    command: None,
+                });
+            }
+        }
+    }
+
+    None
+}
+
+struct CacheSpec {
+    title: &'static str,
+    subtitle: &'static str,
+    explanation: &'static str,
+    command: Option<&'static str>,
+    candidates: Vec<PathBuf>,
+}
+
+fn cache_specs(env: &DevEnv, overrides: &CacheOverrides) -> Vec<CacheSpec> {
+    let mut specs = Vec::new();
+
     // Command caches (cleanup delegated to the owning tool).
     let mut pnpm_candidates = Vec::new();
     if let Some(pnpm_home) = &overrides.pnpm_home {
@@ -88,50 +228,36 @@ pub(crate) fn detect_caches_with(env: &DevEnv, overrides: &CacheOverrides) -> Ve
     if let Some(local_app_data) = &env.local_app_data {
         pnpm_candidates.push(local_app_data.join("pnpm").join("store"));
     }
-    emit_candidates(
-        &pnpm_candidates,
-        CacheMeta {
-            title: "pnpm store",
-            subtitle: "Shared by your projects",
-            explanation: "Let pnpm remove only the packages no project uses.",
-            command: Some("pnpm store prune"),
-        },
-        &mut seen,
-        &mut items,
-    );
+    specs.push(CacheSpec {
+        title: "pnpm store",
+        subtitle: "Shared by your projects",
+        explanation: "Let pnpm remove only the packages no project uses.",
+        command: Some("pnpm store prune"),
+        candidates: pnpm_candidates,
+    });
 
     if let Some(home) = &env.home {
-        let homebrew_cache = home.join("Library").join("Caches").join("Homebrew");
-        emit_candidates(
-            &[homebrew_cache],
-            CacheMeta {
-                title: "Homebrew downloads",
-                subtitle: "Old installers",
-                explanation: "Let Homebrew decide which downloaded bottles and casks are out of date.",
-                command: Some("brew cleanup"),
-            },
-            &mut seen,
-            &mut items,
-        );
+        specs.push(CacheSpec {
+            title: "Homebrew downloads",
+            subtitle: "Old installers",
+            explanation: "Let Homebrew decide which downloaded bottles and casks are out of date.",
+            command: Some("brew cleanup"),
+            candidates: vec![home.join("Library").join("Caches").join("Homebrew")],
+        });
 
-        let conda_candidates = [
-            home.join(".conda").join("pkgs"),
-            home.join("miniconda3").join("pkgs"),
-            home.join("anaconda3").join("pkgs"),
-            home.join("miniforge3").join("pkgs"),
-            home.join("mambaforge").join("pkgs"),
-        ];
-        emit_candidates(
-            &conda_candidates,
-            CacheMeta {
-                title: "Conda package cache",
-                subtitle: "Shared across environments",
-                explanation: "Hard-linked into Conda and Mamba environments. Let Conda remove unused package tarballs and caches.",
-                command: Some("conda clean --all"),
-            },
-            &mut seen,
-            &mut items,
-        );
+        specs.push(CacheSpec {
+            title: "Conda package cache",
+            subtitle: "Shared across environments",
+            explanation: "Hard-linked into Conda and Mamba environments. Let Conda remove unused package tarballs and caches.",
+            command: Some("conda clean --all"),
+            candidates: vec![
+                home.join(".conda").join("pkgs"),
+                home.join("miniconda3").join("pkgs"),
+                home.join("anaconda3").join("pkgs"),
+                home.join("miniforge3").join("pkgs"),
+                home.join("mambaforge").join("pkgs"),
+            ],
+        });
     }
 
     // Safe caches (re-downloaded or rebuilt automatically when needed).
@@ -148,30 +274,22 @@ pub(crate) fn detect_caches_with(env: &DevEnv, overrides: &CacheOverrides) -> Ve
     if let Some(local_app_data) = &env.local_app_data {
         npm_candidates.push(local_app_data.join("npm-cache"));
     }
-    emit_candidates(
-        &npm_candidates,
-        CacheMeta {
-            title: "npm cache",
-            subtitle: "Downloaded again when needed",
-            explanation: "Cached tarballs from npm installs. npm downloads packages again when needed.",
-            command: None,
-        },
-        &mut seen,
-        &mut items,
-    );
+    specs.push(CacheSpec {
+        title: "npm cache",
+        subtitle: "Downloaded again when needed",
+        explanation: "Cached tarballs from npm installs. npm downloads packages again when needed.",
+        command: None,
+        candidates: npm_candidates,
+    });
 
     if let Some(home) = &env.home {
-        emit_candidates(
-            &[home.join(".npm").join("_npx")],
-            CacheMeta {
-                title: "npx cache",
-                subtitle: "Temporary CLI packages",
-                explanation: "Cached packages downloaded for one-off npx commands. They are downloaded again when run.",
-                command: None,
-            },
-            &mut seen,
-            &mut items,
-        );
+        specs.push(CacheSpec {
+            title: "npx cache",
+            subtitle: "Temporary CLI packages",
+            explanation: "Cached packages downloaded for one-off npx commands. They are downloaded again when run.",
+            command: None,
+            candidates: vec![home.join(".npm").join("_npx")],
+        });
     }
 
     let mut cargo_candidates = Vec::new();
@@ -181,17 +299,13 @@ pub(crate) fn detect_caches_with(env: &DevEnv, overrides: &CacheOverrides) -> Ve
     if let Some(home) = &env.home {
         cargo_candidates.push(home.join(".cargo").join("registry"));
     }
-    emit_candidates(
-        &cargo_candidates,
-        CacheMeta {
-            title: "Cargo registry",
-            subtitle: "Downloaded again when needed",
-            explanation: "Downloaded crate sources and archives. Cargo fetches them again when needed.",
-            command: None,
-        },
-        &mut seen,
-        &mut items,
-    );
+    specs.push(CacheSpec {
+        title: "Cargo registry",
+        subtitle: "Downloaded again when needed",
+        explanation: "Downloaded crate sources and archives. Cargo fetches them again when needed.",
+        command: None,
+        candidates: cargo_candidates,
+    });
 
     let mut uv_candidates = Vec::new();
     if let Some(uv_cache) = &overrides.uv_cache_dir
@@ -208,17 +322,13 @@ pub(crate) fn detect_caches_with(env: &DevEnv, overrides: &CacheOverrides) -> Ve
     if let Some(local_app_data) = &env.local_app_data {
         uv_candidates.push(local_app_data.join("uv").join("cache"));
     }
-    emit_candidates(
-        &uv_candidates,
-        CacheMeta {
-            title: "uv cache",
-            subtitle: "Downloaded again when needed",
-            explanation: "Cached Python packages and wheels downloaded by uv. They are downloaded again when needed.",
-            command: None,
-        },
-        &mut seen,
-        &mut items,
-    );
+    specs.push(CacheSpec {
+        title: "uv cache",
+        subtitle: "Downloaded again when needed",
+        explanation: "Cached Python packages and wheels downloaded by uv. They are downloaded again when needed.",
+        command: None,
+        candidates: uv_candidates,
+    });
 
     let mut pip_candidates = Vec::new();
     if let Some(home) = &env.home {
@@ -230,17 +340,13 @@ pub(crate) fn detect_caches_with(env: &DevEnv, overrides: &CacheOverrides) -> Ve
     if let Some(local_app_data) = &env.local_app_data {
         pip_candidates.push(local_app_data.join("pip").join("Cache"));
     }
-    emit_candidates(
-        &pip_candidates,
-        CacheMeta {
-            title: "pip cache",
-            subtitle: "Downloaded again when needed",
-            explanation: "Cached Python packages and wheels downloaded by pip. They are downloaded again when needed.",
-            command: None,
-        },
-        &mut seen,
-        &mut items,
-    );
+    specs.push(CacheSpec {
+        title: "pip cache",
+        subtitle: "Downloaded again when needed",
+        explanation: "Cached Python packages and wheels downloaded by pip. They are downloaded again when needed.",
+        command: None,
+        candidates: pip_candidates,
+    });
 
     let mut bun_candidates = Vec::new();
     if let Some(bun_install) = &overrides.bun_install {
@@ -249,17 +355,13 @@ pub(crate) fn detect_caches_with(env: &DevEnv, overrides: &CacheOverrides) -> Ve
     if let Some(home) = &env.home {
         bun_candidates.push(home.join(".bun").join("install").join("cache"));
     }
-    emit_candidates(
-        &bun_candidates,
-        CacheMeta {
-            title: "Bun cache",
-            subtitle: "Downloaded again when needed",
-            explanation: "Cached packages downloaded by Bun. They are downloaded again when needed.",
-            command: None,
-        },
-        &mut seen,
-        &mut items,
-    );
+    specs.push(CacheSpec {
+        title: "Bun cache",
+        subtitle: "Downloaded again when needed",
+        explanation: "Cached packages downloaded by Bun. They are downloaded again when needed.",
+        command: None,
+        candidates: bun_candidates,
+    });
 
     let mut gradle_candidates = Vec::new();
     if let Some(gradle_home) = &overrides.gradle_user_home {
@@ -268,17 +370,13 @@ pub(crate) fn detect_caches_with(env: &DevEnv, overrides: &CacheOverrides) -> Ve
     if let Some(home) = &env.home {
         gradle_candidates.push(home.join(".gradle").join("caches"));
     }
-    emit_candidates(
-        &gradle_candidates,
-        CacheMeta {
-            title: "Gradle caches",
-            subtitle: "Downloaded again when needed",
-            explanation: "Downloaded Gradle artifacts and build caches. Gradle downloads or rebuilds them when needed.",
-            command: None,
-        },
-        &mut seen,
-        &mut items,
-    );
+    specs.push(CacheSpec {
+        title: "Gradle caches",
+        subtitle: "Downloaded again when needed",
+        explanation: "Downloaded Gradle artifacts and build caches. Gradle downloads or rebuilds them when needed.",
+        command: None,
+        candidates: gradle_candidates,
+    });
 
     let mut go_candidates = Vec::new();
     if let Some(gomodcache) = &overrides.gomodcache
@@ -292,17 +390,13 @@ pub(crate) fn detect_caches_with(env: &DevEnv, overrides: &CacheOverrides) -> Ve
     if let Some(home) = &env.home {
         go_candidates.push(home.join("go").join("pkg").join("mod"));
     }
-    emit_candidates(
-        &go_candidates,
-        CacheMeta {
-            title: "Go module cache",
-            subtitle: "Downloaded again when needed",
-            explanation: "Downloaded Go module sources. Go fetches them again when needed.",
-            command: None,
-        },
-        &mut seen,
-        &mut items,
-    );
+    specs.push(CacheSpec {
+        title: "Go module cache",
+        subtitle: "Downloaded again when needed",
+        explanation: "Downloaded Go module sources. Go fetches them again when needed.",
+        command: None,
+        candidates: go_candidates,
+    });
 
     let mut t3_updater_candidates = Vec::new();
     if let Some(home) = &env.home {
@@ -311,17 +405,14 @@ pub(crate) fn detect_caches_with(env: &DevEnv, overrides: &CacheOverrides) -> Ve
     if let Some(local_app_data) = &env.local_app_data {
         t3_updater_candidates.push(local_app_data.join("t3code-updater"));
     }
-    emit_candidates(
-        &t3_updater_candidates,
-        CacheMeta {
-            title: "T3 Code updater",
-            subtitle: "Downloaded updates",
-            explanation: "Cached T3 Code update installers. They are downloaded again if an update is needed.",
-            command: None,
-        },
-        &mut seen,
-        &mut items,
-    );
+    specs.push(CacheSpec {
+        title: "T3 Code updater",
+        subtitle: "Downloaded updates",
+        explanation:
+            "Cached T3 Code update installers. They are downloaded again if an update is needed.",
+        command: None,
+        candidates: t3_updater_candidates,
+    });
 
     let mut go_build_candidates = Vec::new();
     if let Some(gocache) = &overrides.gocache
@@ -338,17 +429,14 @@ pub(crate) fn detect_caches_with(env: &DevEnv, overrides: &CacheOverrides) -> Ve
     if let Some(local_app_data) = &env.local_app_data {
         go_build_candidates.push(local_app_data.join("go-build"));
     }
-    emit_candidates(
-        &go_build_candidates,
-        CacheMeta {
-            title: "Go build cache",
-            subtitle: "Rebuilt automatically when needed",
-            explanation: "Cached build artifacts from the Go compiler. Go rebuilds them automatically when needed.",
-            command: None,
-        },
-        &mut seen,
-        &mut items,
-    );
+    specs.push(CacheSpec {
+        title: "Go build cache",
+        subtitle: "Rebuilt automatically when needed",
+        explanation:
+            "Cached build artifacts from the Go compiler. Go rebuilds them automatically when needed.",
+        command: None,
+        candidates: go_build_candidates,
+    });
 
     let mut yarn_candidates = Vec::new();
     if let Some(yarn_cache) = &overrides.yarn_cache_folder
@@ -365,30 +453,23 @@ pub(crate) fn detect_caches_with(env: &DevEnv, overrides: &CacheOverrides) -> Ve
     if let Some(local_app_data) = &env.local_app_data {
         yarn_candidates.push(local_app_data.join("Yarn").join("Cache"));
     }
-    emit_candidates(
-        &yarn_candidates,
-        CacheMeta {
-            title: "Yarn cache",
-            subtitle: "Downloaded again when needed",
-            explanation: "Cached packages downloaded by Yarn. Yarn fetches them again when needed.",
-            command: None,
-        },
-        &mut seen,
-        &mut items,
-    );
+    specs.push(CacheSpec {
+        title: "Yarn cache",
+        subtitle: "Downloaded again when needed",
+        explanation: "Cached packages downloaded by Yarn. Yarn fetches them again when needed.",
+        command: None,
+        candidates: yarn_candidates,
+    });
 
     if let Some(home) = &env.home {
-        emit_candidates(
-            &[home.join(".yarn").join("berry").join("cache")],
-            CacheMeta {
-                title: "Yarn Berry cache",
-                subtitle: "Downloaded again when needed",
-                explanation: "Global Yarn Berry package cache. Yarn downloads packages again when needed.",
-                command: None,
-            },
-            &mut seen,
-            &mut items,
-        );
+        specs.push(CacheSpec {
+            title: "Yarn Berry cache",
+            subtitle: "Downloaded again when needed",
+            explanation:
+                "Global Yarn Berry package cache. Yarn downloads packages again when needed.",
+            command: None,
+            candidates: vec![home.join(".yarn").join("berry").join("cache")],
+        });
     }
 
     let mut cargo_git_candidates = Vec::new();
@@ -398,17 +479,13 @@ pub(crate) fn detect_caches_with(env: &DevEnv, overrides: &CacheOverrides) -> Ve
     if let Some(home) = &env.home {
         cargo_git_candidates.push(home.join(".cargo").join("git"));
     }
-    emit_candidates(
-        &cargo_git_candidates,
-        CacheMeta {
-            title: "Cargo git cache",
-            subtitle: "Downloaded again when needed",
-            explanation: "Cached Git repositories and checkouts for Cargo dependencies. Cargo fetches them again when needed.",
-            command: None,
-        },
-        &mut seen,
-        &mut items,
-    );
+    specs.push(CacheSpec {
+        title: "Cargo git cache",
+        subtitle: "Downloaded again when needed",
+        explanation: "Cached Git repositories and checkouts for Cargo dependencies. Cargo fetches them again when needed.",
+        command: None,
+        candidates: cargo_git_candidates,
+    });
 
     let mut rustup_download_candidates = Vec::new();
     if let Some(rustup_home) = &overrides.rustup_home
@@ -419,17 +496,14 @@ pub(crate) fn detect_caches_with(env: &DevEnv, overrides: &CacheOverrides) -> Ve
     if let Some(home) = &env.home {
         rustup_download_candidates.push(home.join(".rustup").join("downloads"));
     }
-    emit_candidates(
-        &rustup_download_candidates,
-        CacheMeta {
-            title: "Rustup downloads",
-            subtitle: "Downloaded toolchain archives",
-            explanation: "Cached Rust toolchain download archives. Installed toolchains are kept untouched.",
-            command: None,
-        },
-        &mut seen,
-        &mut items,
-    );
+    specs.push(CacheSpec {
+        title: "Rustup downloads",
+        subtitle: "Downloaded toolchain archives",
+        explanation:
+            "Cached Rust toolchain download archives. Installed toolchains are kept untouched.",
+        command: None,
+        candidates: rustup_download_candidates,
+    });
 
     let mut sccache_candidates = Vec::new();
     if let Some(sccache_dir) = &overrides.sccache_dir
@@ -446,30 +520,24 @@ pub(crate) fn detect_caches_with(env: &DevEnv, overrides: &CacheOverrides) -> Ve
     if let Some(local_app_data) = &env.local_app_data {
         sccache_candidates.push(local_app_data.join("Mozilla").join("sccache"));
     }
-    emit_candidates(
-        &sccache_candidates,
-        CacheMeta {
-            title: "sccache",
-            subtitle: "Rebuilt automatically when needed",
-            explanation: "Shared compilation cache from sccache. Future builds repopulate it automatically.",
-            command: None,
-        },
-        &mut seen,
-        &mut items,
-    );
+    specs.push(CacheSpec {
+        title: "sccache",
+        subtitle: "Rebuilt automatically when needed",
+        explanation:
+            "Shared compilation cache from sccache. Future builds repopulate it automatically.",
+        command: None,
+        candidates: sccache_candidates,
+    });
 
     if let Some(home) = &env.home {
-        emit_candidates(
-            &[home.join(".m2").join("repository")],
-            CacheMeta {
-                title: "Maven repository",
-                subtitle: "Downloaded again when needed",
-                explanation: "Local Maven artifact cache. Maven downloads dependencies again on the next build.",
-                command: None,
-            },
-            &mut seen,
-            &mut items,
-        );
+        specs.push(CacheSpec {
+            title: "Maven repository",
+            subtitle: "Downloaded again when needed",
+            explanation:
+                "Local Maven artifact cache. Maven downloads dependencies again on the next build.",
+            command: None,
+            candidates: vec![home.join(".m2").join("repository")],
+        });
     }
 
     let mut nuget_candidates = Vec::new();
@@ -481,17 +549,13 @@ pub(crate) fn detect_caches_with(env: &DevEnv, overrides: &CacheOverrides) -> Ve
     if let Some(home) = &env.home {
         nuget_candidates.push(home.join(".nuget").join("packages"));
     }
-    emit_candidates(
-        &nuget_candidates,
-        CacheMeta {
-            title: "NuGet packages",
-            subtitle: "Downloaded again when needed",
-            explanation: "Global NuGet package cache. .NET restores packages again on the next build.",
-            command: None,
-        },
-        &mut seen,
-        &mut items,
-    );
+    specs.push(CacheSpec {
+        title: "NuGet packages",
+        subtitle: "Downloaded again when needed",
+        explanation: "Global NuGet package cache. .NET restores packages again on the next build.",
+        command: None,
+        candidates: nuget_candidates,
+    });
 
     let mut poetry_candidates = Vec::new();
     if let Some(home) = &env.home {
@@ -503,17 +567,13 @@ pub(crate) fn detect_caches_with(env: &DevEnv, overrides: &CacheOverrides) -> Ve
     if let Some(local_app_data) = &env.local_app_data {
         poetry_candidates.push(local_app_data.join("pypoetry").join("Cache"));
     }
-    emit_candidates(
-        &poetry_candidates,
-        CacheMeta {
-            title: "Poetry cache",
-            subtitle: "Downloaded again when needed",
-            explanation: "Cached Python packages and wheels downloaded by Poetry. They are downloaded again when needed.",
-            command: None,
-        },
-        &mut seen,
-        &mut items,
-    );
+    specs.push(CacheSpec {
+        title: "Poetry cache",
+        subtitle: "Downloaded again when needed",
+        explanation: "Cached Python packages and wheels downloaded by Poetry. They are downloaded again when needed.",
+        command: None,
+        candidates: poetry_candidates,
+    });
 
     let mut pre_commit_candidates = Vec::new();
     if let Some(pre_commit_home) = &overrides.pre_commit_home
@@ -530,17 +590,14 @@ pub(crate) fn detect_caches_with(env: &DevEnv, overrides: &CacheOverrides) -> Ve
     if let Some(local_app_data) = &env.local_app_data {
         pre_commit_candidates.push(local_app_data.join("pre-commit"));
     }
-    emit_candidates(
-        &pre_commit_candidates,
-        CacheMeta {
-            title: "pre-commit cache",
-            subtitle: "Rebuilt automatically when needed",
-            explanation: "Cached Git hook environments created by pre-commit. They are recreated on the next commit.",
-            command: None,
-        },
-        &mut seen,
-        &mut items,
-    );
+    specs.push(CacheSpec {
+        title: "pre-commit cache",
+        subtitle: "Rebuilt automatically when needed",
+        explanation:
+            "Cached Git hook environments created by pre-commit. They are recreated on the next commit.",
+        command: None,
+        candidates: pre_commit_candidates,
+    });
 
     let mut deno_candidates = Vec::new();
     if let Some(deno_dir) = &overrides.deno_dir
@@ -557,17 +614,13 @@ pub(crate) fn detect_caches_with(env: &DevEnv, overrides: &CacheOverrides) -> Ve
     if let Some(local_app_data) = &env.local_app_data {
         deno_candidates.push(local_app_data.join("deno"));
     }
-    emit_candidates(
-        &deno_candidates,
-        CacheMeta {
-            title: "Deno cache",
-            subtitle: "Downloaded again when needed",
-            explanation: "Cached remote modules, npm packages, and compiled code from Deno. Deno fetches them again when needed.",
-            command: None,
-        },
-        &mut seen,
-        &mut items,
-    );
+    specs.push(CacheSpec {
+        title: "Deno cache",
+        subtitle: "Downloaded again when needed",
+        explanation: "Cached remote modules, npm packages, and compiled code from Deno. Deno fetches them again when needed.",
+        command: None,
+        candidates: deno_candidates,
+    });
 
     let mut playwright_candidates = Vec::new();
     if let Some(playwright_dir) = &overrides.playwright_browsers_path
@@ -584,34 +637,13 @@ pub(crate) fn detect_caches_with(env: &DevEnv, overrides: &CacheOverrides) -> Ve
     if let Some(local_app_data) = &env.local_app_data {
         playwright_candidates.push(local_app_data.join("ms-playwright"));
     }
-    emit_candidates(
-        &playwright_candidates,
-        CacheMeta {
-            title: "Playwright browsers",
-            subtitle: "Downloaded browser binaries",
-            explanation: "Cached Chromium, Firefox, and WebKit binaries for Playwright. Reinstall anytime with `npx playwright install`.",
-            command: None,
-        },
-        &mut seen,
-        &mut items,
-    );
-
-    let mut cypress_roots = Vec::new();
-    if let Some(cypress_dir) = &overrides.cypress_cache_folder
-        && looks_like_cypress_cache(cypress_dir)
-    {
-        cypress_roots.push(cypress_dir.clone());
-    }
-    if let Some(home) = &env.home {
-        cypress_roots.push(home.join("Library").join("Caches").join("Cypress"));
-    }
-    if let Some(xdg_cache) = &env.xdg_cache_home {
-        cypress_roots.push(xdg_cache.join("Cypress"));
-    }
-    if let Some(local_app_data) = &env.local_app_data {
-        cypress_roots.push(local_app_data.join("Cypress").join("Cache"));
-    }
-    emit_cypress_versions(&cypress_roots, &mut seen, &mut items);
+    specs.push(CacheSpec {
+        title: "Playwright browsers",
+        subtitle: "Downloaded browser binaries",
+        explanation: "Cached Chromium, Firefox, and WebKit binaries for Playwright. Reinstall anytime with `npx playwright install`.",
+        command: None,
+        candidates: playwright_candidates,
+    });
 
     let mut puppeteer_candidates = Vec::new();
     if let Some(home) = &env.home {
@@ -620,17 +652,14 @@ pub(crate) fn detect_caches_with(env: &DevEnv, overrides: &CacheOverrides) -> Ve
     if let Some(xdg_cache) = &env.xdg_cache_home {
         puppeteer_candidates.push(xdg_cache.join("puppeteer"));
     }
-    emit_candidates(
-        &puppeteer_candidates,
-        CacheMeta {
-            title: "Puppeteer cache",
-            subtitle: "Downloaded browser binaries",
-            explanation: "Cached browser binaries downloaded by Puppeteer. They are downloaded again when needed.",
-            command: None,
-        },
-        &mut seen,
-        &mut items,
-    );
+    specs.push(CacheSpec {
+        title: "Puppeteer cache",
+        subtitle: "Downloaded browser binaries",
+        explanation:
+            "Cached browser binaries downloaded by Puppeteer. They are downloaded again when needed.",
+        command: None,
+        candidates: puppeteer_candidates,
+    });
 
     let mut electron_candidates = Vec::new();
     if let Some(home) = &env.home {
@@ -642,17 +671,13 @@ pub(crate) fn detect_caches_with(env: &DevEnv, overrides: &CacheOverrides) -> Ve
     if let Some(local_app_data) = &env.local_app_data {
         electron_candidates.push(local_app_data.join("electron").join("Cache"));
     }
-    emit_candidates(
-        &electron_candidates,
-        CacheMeta {
-            title: "Electron cache",
-            subtitle: "Downloaded Electron binaries",
-            explanation: "Cached Electron runtime archives. They are downloaded again when needed.",
-            command: None,
-        },
-        &mut seen,
-        &mut items,
-    );
+    specs.push(CacheSpec {
+        title: "Electron cache",
+        subtitle: "Downloaded Electron binaries",
+        explanation: "Cached Electron runtime archives. They are downloaded again when needed.",
+        command: None,
+        candidates: electron_candidates,
+    });
 
     let mut electron_builder_candidates = Vec::new();
     if let Some(home) = &env.home {
@@ -665,19 +690,34 @@ pub(crate) fn detect_caches_with(env: &DevEnv, overrides: &CacheOverrides) -> Ve
     if let Some(local_app_data) = &env.local_app_data {
         electron_builder_candidates.push(local_app_data.join("electron-builder").join("Cache"));
     }
-    emit_candidates(
-        &electron_builder_candidates,
-        CacheMeta {
-            title: "electron-builder cache",
-            subtitle: "Downloaded packaging tools",
-            explanation: "Cached code-signing and packaging binaries downloaded by electron-builder. They are downloaded again when needed.",
-            command: None,
-        },
-        &mut seen,
-        &mut items,
-    );
+    specs.push(CacheSpec {
+        title: "electron-builder cache",
+        subtitle: "Downloaded packaging tools",
+        explanation: "Cached code-signing and packaging binaries downloaded by electron-builder. They are downloaded again when needed.",
+        command: None,
+        candidates: electron_builder_candidates,
+    });
 
-    items
+    specs
+}
+
+fn cypress_cache_roots(env: &DevEnv, overrides: &CacheOverrides) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(cypress_dir) = &overrides.cypress_cache_folder
+        && looks_like_cypress_cache(cypress_dir)
+    {
+        roots.push(cypress_dir.clone());
+    }
+    if let Some(home) = &env.home {
+        roots.push(home.join("Library").join("Caches").join("Cypress"));
+    }
+    if let Some(xdg_cache) = &env.xdg_cache_home {
+        roots.push(xdg_cache.join("Cypress"));
+    }
+    if let Some(local_app_data) = &env.local_app_data {
+        roots.push(local_app_data.join("Cypress").join("Cache"));
+    }
+    roots
 }
 
 fn has_cachedir_tag(dir: &Path) -> bool {
@@ -1033,6 +1073,71 @@ fn is_go_cache_entry_name(name: &str) -> bool {
         .is_some_and(|hex| hex.len() >= 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+struct CypressVersion {
+    path: PathBuf,
+    name: String,
+    mtime: Option<u64>,
+    superseded: bool,
+}
+
+fn cypress_root_versions(root: &Path) -> Vec<CypressVersion> {
+    if !is_real_dir(root) {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+
+    let mut versions_found: Vec<(PathBuf, String, versions::VersionKey, Option<u64>)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !is_real_dir(&path) {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.is_empty() || name.starts_with('.') {
+            continue;
+        }
+        let Some(key) = versions::parse_version_key(name) else {
+            continue;
+        };
+        if key.nums.len() < 2 {
+            continue;
+        }
+        let mtime = modified_secs(&path).max(modified_secs(&path.join("binary_state.json")));
+        let name = name.to_owned();
+        versions_found.push((path, name, key, mtime));
+    }
+    if versions_found.is_empty() {
+        return Vec::new();
+    }
+
+    let max_mtime = versions_found.iter().filter_map(|(_, _, _, m)| *m).max();
+    let max_ver = versions_found.iter().map(|(_, _, k, _)| k).max().cloned();
+
+    versions_found.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.1.cmp(&b.1)));
+    let total = versions_found.len();
+
+    versions_found
+        .into_iter()
+        .map(|(path, name, key, mtime)| {
+            // Keep both the newest-by-mtime and highest-by-version entries as Review;
+            // only strictly superseded versions are marked Safe.
+            let superseded = total >= 2
+                && max_mtime.is_some_and(|newest| mtime.is_some_and(|m| m < newest))
+                && max_ver.as_ref().is_some_and(|highest| &key < highest);
+            CypressVersion {
+                path,
+                name,
+                mtime,
+                superseded,
+            }
+        })
+        .collect()
+}
+
 fn emit_cypress_versions(roots: &[PathBuf], seen: &mut HashSet<PathBuf>, items: &mut Vec<DevItem>) {
     let mut seen_roots = HashSet::new();
     for root in roots {
@@ -1043,56 +1148,14 @@ fn emit_cypress_versions(roots: &[PathBuf], seen: &mut HashSet<PathBuf>, items: 
         if !seen_roots.insert(root_key) {
             continue;
         }
-        let Ok(entries) = fs::read_dir(root) else {
-            continue;
-        };
 
-        let mut versions_found: Vec<(PathBuf, String, versions::VersionKey, Option<u64>)> =
-            Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !is_real_dir(&path) {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if name.is_empty() || name.starts_with('.') {
-                continue;
-            }
-            let Some(key) = versions::parse_version_key(name) else {
-                continue;
-            };
-            if key.nums.len() < 2 {
-                continue;
-            }
-            let mtime = modified_secs(&path).max(modified_secs(&path.join("binary_state.json")));
-            let name = name.to_owned();
-            versions_found.push((path, name, key, mtime));
-        }
-        if versions_found.is_empty() {
-            continue;
-        }
-
-        let max_mtime = versions_found.iter().filter_map(|(_, _, _, m)| *m).max();
-        let max_ver = versions_found.iter().map(|(_, _, k, _)| k).max().cloned();
-
-        versions_found.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.1.cmp(&b.1)));
-        let total = versions_found.len();
-
-        for (path, name, key, mtime) in versions_found {
-            let entry_key = canonical_key(&path);
+        for version in cypress_root_versions(root) {
+            let entry_key = canonical_key(&version.path);
             if !seen.insert(entry_key) {
                 continue;
             }
 
-            // Keep both the newest-by-mtime and highest-by-version entries as Review;
-            // only strictly superseded versions are marked Safe.
-            let superseded = total >= 2
-                && max_mtime.is_some_and(|newest| mtime.is_some_and(|m| m < newest))
-                && max_ver.as_ref().is_some_and(|highest| &key < highest);
-
-            let (safety, subtitle, explanation) = if superseded {
+            let (safety, subtitle, explanation) = if version.superseded {
                 (
                     DevSafety::Safe,
                     "Old version",
@@ -1106,20 +1169,20 @@ fn emit_cypress_versions(roots: &[PathBuf], seen: &mut HashSet<PathBuf>, items: 
                 )
             };
 
-            let path_str = path.to_string_lossy().into_owned();
+            let path_str = version.path.to_string_lossy().into_owned();
             items.push(DevItem {
                 id: path_str.clone(),
                 group: DevGroup::PackageCaches,
                 kind: DevItemKind::PackageCache,
-                title: format!("Cypress {name}"),
+                title: format!("Cypress {}", version.name),
                 subtitle: subtitle.into(),
                 explanation: explanation.into(),
                 path: Some(path_str),
                 safety,
                 command: None,
-                allocated_bytes: scan::stored_size(&path),
+                allocated_bytes: scan::stored_size(&version.path),
                 reclaimable: ReclaimableSize::Measuring,
-                modified: mtime,
+                modified: version.mtime,
                 evidence: None,
             });
         }

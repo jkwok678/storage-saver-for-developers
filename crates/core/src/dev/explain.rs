@@ -5,6 +5,7 @@ use std::fs::{self, Metadata};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use super::caches::{CacheOverrides, classify_cache_path};
 use super::projects::{
     evaluate_artifact_path, find_worktree_safe_parts, inspect_standalone_git_repo,
     inspect_worktree, is_linked_worktree, worktree_remove_command,
@@ -67,11 +68,25 @@ const T3_PROTECTED_NAMES: &[&str] = &[
 
 /// Explain a single path using the current environment and default scan configuration.
 pub fn explain_path(path: &Path) -> PathExplanation {
-    explain_path_with(path, &DevEnv::current(), &DevScanConfig::default())
+    explain_path_with_overrides(
+        path,
+        &DevEnv::current(),
+        &DevScanConfig::default(),
+        &CacheOverrides::current(),
+    )
 }
 
 /// Explain a single path directly without scanning the whole disk.
-pub fn explain_path_with(path: &Path, env: &DevEnv, _config: &DevScanConfig) -> PathExplanation {
+pub fn explain_path_with(path: &Path, env: &DevEnv, config: &DevScanConfig) -> PathExplanation {
+    explain_path_with_overrides(path, env, config, &CacheOverrides::default())
+}
+
+pub(crate) fn explain_path_with_overrides(
+    path: &Path,
+    env: &DevEnv,
+    _config: &DevScanConfig,
+    cache_overrides: &CacheOverrides,
+) -> PathExplanation {
     let path_str = path.to_string_lossy().into_owned();
     let Ok(meta) = fs::symlink_metadata(path) else {
         return PathExplanation {
@@ -149,7 +164,9 @@ pub fn explain_path_with(path: &Path, env: &DevEnv, _config: &DevScanConfig) -> 
         exp
     } else if let Some(exp) = explain_temp_entry(path, &resolved, &meta, env, is_symlink) {
         exp
-    } else if let Some(exp) = explain_known_cache(path, &resolved, &meta, env, is_symlink) {
+    } else if let Some(exp) =
+        explain_known_cache(path, &resolved, &meta, env, cache_overrides, is_symlink)
+    {
         exp
     } else if !is_symlink
         && meta.file_type().is_dir()
@@ -1533,121 +1550,38 @@ fn explain_known_cache(
     resolved: &Path,
     _meta: &Metadata,
     env: &DevEnv,
+    cache_overrides: &CacheOverrides,
     is_symlink: bool,
 ) -> Option<PathExplanation> {
-    let home = env.home.as_deref()?;
-    let key = canonical_key(resolved);
+    let classification = classify_cache_path(resolved, env, cache_overrides)?;
+    let allocated_bytes = measure_allocated(path, is_symlink);
+    let rebuildable_bytes = if classification.safety == DevSafety::Safe {
+        allocated_bytes.unwrap_or(0)
+    } else {
+        0
+    };
 
-    let command_caches: [(&[&str], &str, &str); 2] = [
-        (
-            &["Library", "pnpm", "store"],
-            "pnpm store prune",
-            "Shared pnpm package store; use `pnpm store prune` instead of deleting directly",
-        ),
-        (
-            &["Library", "Caches", "Homebrew"],
-            "brew cleanup",
-            "Homebrew downloads cache; use `brew cleanup` instead of deleting directly",
-        ),
-    ];
-    for (parts, cmd, reason) in command_caches {
-        let mut target = home.to_path_buf();
-        for p in parts {
-            target.push(p);
-        }
-        if key.starts_with(canonical_key(&target)) {
-            let allocated_bytes = measure_allocated(path, is_symlink);
-            return Some(PathExplanation {
-                path: path.to_string_lossy().into_owned(),
-                exists: true,
-                verdict: DevSafety::Command.verdict_slug().into(),
-                kind: "cache".into(),
-                owner: None,
-                project: None,
-                project_exists: None,
-                state: None,
-                in_use: false,
-                branch: None,
-                merged_into: None,
-                upstream_gone: None,
-                suggested_action: Some("review".into()),
-                allocated_bytes,
-                rebuildable_bytes: 0,
-                original_file_count: 0,
-                reasons: vec![reason.into()],
-                safe_parts: Vec::new(),
-                command: Some(cmd.into()),
-            });
-        }
-    }
-
-    let safe_cache_roots: [(&[&str], &str); 7] = [
-        (
-            &[".npm"],
-            "npm cache; packages are downloaded again when needed",
-        ),
-        (
-            &[".cargo", "registry"],
-            "Cargo registry cache; crates are downloaded again when needed",
-        ),
-        (
-            &[".bun", "install", "cache"],
-            "Bun package cache; downloaded again when needed",
-        ),
-        (
-            &[".gradle", "caches"],
-            "Gradle cache; downloaded or rebuilt when needed",
-        ),
-        (
-            &["go", "pkg", "mod"],
-            "Go module cache; modules are downloaded again when needed",
-        ),
-        (
-            &["Library", "Caches"],
-            "macOS user cache; rebuilt automatically when needed",
-        ),
-        (
-            &["Library", "Developer", "Xcode", "DerivedData"],
-            "Xcode derived build data; rebuilt automatically on next build",
-        ),
-    ];
-
-    for (parts, reason) in safe_cache_roots {
-        let mut target = home.to_path_buf();
-        for p in parts {
-            target.push(p);
-        }
-        let target_key = canonical_key(&target);
-        // Require either the exact safe cache root or a child inside it (for Library/Caches,
-        // avoid claiming the top-level Library/Caches root? Actually Library/Caches children and
-        // exact package cache roots are both safe caches.)
-        if key == target_key || key.starts_with(&target_key) {
-            let allocated_bytes = measure_allocated(path, is_symlink);
-            return Some(PathExplanation {
-                path: path.to_string_lossy().into_owned(),
-                exists: true,
-                verdict: DevSafety::Safe.verdict_slug().into(),
-                kind: "cache".into(),
-                owner: None,
-                project: None,
-                project_exists: None,
-                state: None,
-                in_use: false,
-                branch: None,
-                merged_into: None,
-                upstream_gone: None,
-                suggested_action: Some("delete".into()),
-                allocated_bytes,
-                rebuildable_bytes: allocated_bytes.unwrap_or(0),
-                original_file_count: 0,
-                reasons: vec![reason.into()],
-                safe_parts: Vec::new(),
-                command: None,
-            });
-        }
-    }
-
-    None
+    Some(PathExplanation {
+        path: path.to_string_lossy().into_owned(),
+        exists: true,
+        verdict: classification.safety.verdict_slug().into(),
+        kind: "cache".into(),
+        owner: None,
+        project: None,
+        project_exists: None,
+        state: None,
+        in_use: false,
+        branch: None,
+        merged_into: None,
+        upstream_gone: None,
+        suggested_action: Some(default_suggested_action(classification.safety).into()),
+        allocated_bytes,
+        rebuildable_bytes,
+        original_file_count: 0,
+        reasons: vec![classification.reason],
+        safe_parts: Vec::new(),
+        command: classification.command,
+    })
 }
 
 fn infer_protected_owner(path: &Path, resolved: &Path, env: &DevEnv) -> Option<&'static str> {
@@ -2219,6 +2153,139 @@ mod tests {
         assert_eq!(main_exp.branch.as_deref(), Some("main"));
         assert_eq!(main_exp.merged_into, None);
         assert_eq!(main_exp.suggested_action.as_deref(), Some("review"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explains_phase_1_caches_cypress_versions_local_app_data_and_overrides() {
+        let root = make_temp_dir("phase13-caches");
+        let local_app = root.join("AppData").join("Local");
+
+        let conda = root.join("miniconda3").join("pkgs");
+        let go_build = root.join("Library").join("Caches").join("go-build");
+        let yarn_berry = root.join(".yarn").join("berry").join("cache");
+        let cargo_git = root.join(".cargo").join("git");
+        let rustup_dl = root.join(".rustup").join("downloads");
+        let rustup_tc = root.join(".rustup").join("toolchains").join("stable");
+        let maven = root.join(".m2").join("repository");
+        let nuget = root.join(".nuget").join("packages");
+        let pre_commit = root.join(".cache").join("pre-commit");
+        let playwright = root.join("Library").join("Caches").join("ms-playwright");
+        let win_pnpm = local_app.join("pnpm").join("store");
+        let win_poetry = local_app.join("pypoetry").join("Cache");
+        let cy_root = root.join("Library").join("Caches").join("Cypress");
+        let cy_old = cy_root.join("12.17.4");
+        let cy_new = cy_root.join("13.15.0");
+        let cy_new_app = cy_new.join("Cypress.app");
+        let cy_old_app = cy_old.join("Cypress.app");
+
+        for dir in [
+            &conda,
+            &go_build,
+            &yarn_berry,
+            &cargo_git,
+            &rustup_dl,
+            &rustup_tc,
+            &maven,
+            &nuget,
+            &pre_commit,
+            &playwright,
+            &win_pnpm,
+            &win_poetry,
+            &cy_old_app,
+            &cy_new_app,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(cy_old.join("binary_state.json"), b"{}").unwrap();
+        fs::write(cy_new.join("binary_state.json"), b"{}").unwrap();
+        let now = current_secs();
+        fs::File::options()
+            .write(true)
+            .open(cy_old.join("binary_state.json"))
+            .unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(now + 60))
+            .unwrap();
+        fs::File::options()
+            .write(true)
+            .open(cy_new.join("binary_state.json"))
+            .unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(now + 300))
+            .unwrap();
+
+        let mut env = test_env(root.clone(), now + 86_400);
+        env.local_app_data = Some(local_app);
+        let cfg = DevScanConfig::default();
+
+        // Conda and Windows pnpm store return Command.
+        let conda_exp = explain_path_with(&conda, &env, &cfg);
+        assert_eq!(conda_exp.verdict, "command");
+        assert_eq!(conda_exp.kind, "cache");
+        assert_eq!(conda_exp.command.as_deref(), Some("conda clean --all"));
+        assert_eq!(conda_exp.rebuildable_bytes, 0);
+
+        let win_pnpm_exp = explain_path_with(&win_pnpm, &env, &cfg);
+        assert_eq!(win_pnpm_exp.verdict, "command");
+        assert_eq!(win_pnpm_exp.command.as_deref(), Some("pnpm store prune"));
+
+        // Safe caches across macOS home and Windows LOCALAPPDATA.
+        for path in [
+            &go_build,
+            &yarn_berry,
+            &cargo_git,
+            &rustup_dl,
+            &maven,
+            &nuget,
+            &pre_commit,
+            &playwright,
+            &win_poetry,
+        ] {
+            let exp = explain_path_with(path, &env, &cfg);
+            assert_eq!(exp.verdict, "safe", "{}", path.display());
+            assert_eq!(exp.kind, "cache", "{}", path.display());
+        }
+
+        // Rustup toolchains must NEVER be classified as a safe cache.
+        let tc_exp = explain_path_with(&rustup_tc, &env, &cfg);
+        assert_eq!(tc_exp.verdict, "review");
+        assert_eq!(tc_exp.kind, "unknown");
+
+        // Cypress root and active version remain `review` (not overridden by `Library/Caches`);
+        // strictly superseded older version and its children are `safe`.
+        let cy_root_exp = explain_path_with(&cy_root, &env, &cfg);
+        assert_eq!(cy_root_exp.verdict, "review");
+        assert_eq!(cy_root_exp.kind, "cache");
+
+        let cy_new_exp = explain_path_with(&cy_new, &env, &cfg);
+        assert_eq!(cy_new_exp.verdict, "review");
+        assert_eq!(cy_new_exp.kind, "cache");
+        assert_eq!(explain_path_with(&cy_new_app, &env, &cfg).verdict, "review");
+
+        let cy_old_exp = explain_path_with(&cy_old, &env, &cfg);
+        assert_eq!(cy_old_exp.verdict, "safe");
+        assert_eq!(cy_old_exp.kind, "cache");
+        assert_eq!(explain_path_with(&cy_old_app, &env, &cfg).verdict, "safe");
+
+        // Custom env overrides work only when validated.
+        let custom_go = root.join("custom-gocache");
+        fs::create_dir_all(&custom_go).unwrap();
+        let overrides = CacheOverrides {
+            gocache: Some(custom_go.clone()),
+            ..CacheOverrides::default()
+        };
+        let unvalidated = explain_path_with_overrides(&custom_go, &env, &cfg, &overrides);
+        assert_eq!(unvalidated.verdict, "review");
+        assert_eq!(unvalidated.kind, "unknown");
+
+        fs::write(
+            custom_go.join("README"),
+            b"This directory holds cached build artifacts from the Go build system.\n",
+        )
+        .unwrap();
+        let validated = explain_path_with_overrides(&custom_go, &env, &cfg, &overrides);
+        assert_eq!(validated.verdict, "safe");
+        assert_eq!(validated.kind, "cache");
 
         let _ = fs::remove_dir_all(&root);
     }
