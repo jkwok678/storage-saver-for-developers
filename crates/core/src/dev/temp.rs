@@ -713,7 +713,8 @@ impl Inspection {
 /// Whether `child` is a known rebuildable dependency, build output, or cache directory.
 pub(super) fn is_rebuildable_dir(name: &str, child: &Path) -> bool {
     match name {
-        "node_modules" | ".next" | ".turbo" | "Caches" | "__pycache__" | ".pytest_cache" => true,
+        "node_modules" | ".next" | ".turbo" | "Caches" | "__pycache__" | ".pytest_cache"
+        | ".nuxt" | ".svelte-kit" | ".mypy_cache" | ".ruff_cache" | ".zig-cache" => true,
         "target" => is_cargo_output(child),
         ".venv" | "venv" => child.join("pyvenv.cfg").is_file(),
         _ => false,

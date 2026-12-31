@@ -21,7 +21,7 @@ const GITDIR_READ_LIMIT: u64 = 4096;
 const GIT_CMD_TIMEOUT: Duration = Duration::from_millis(1500);
 const GIT_STDOUT_LIMIT: usize = 256 * 1024;
 const WORKTREE_IN_USE_SECS: u64 = 600;
-const NODE_MODULES_IN_USE_SECS: u64 = 60;
+const INSTALL_IN_USE_SECS: u64 = 60;
 const LOCKFILE_MAX_ANCESTORS: usize = 4;
 
 /// Hidden folders inside a project where coding tools put linked worktrees.
@@ -118,7 +118,26 @@ struct ArtifactSpec {
     kind_slug: &'static str,
     subtitle: &'static str,
     explanation: &'static str,
+    /// Given the project and the folder, whether the folder really is this artifact.
     proof: fn(&Path, &Path) -> bool,
+    rule: ArtifactRule,
+}
+
+/// How a proven artifact gets its verdict. The text is the reason shown for it.
+enum ArtifactRule {
+    Safe(&'static str),
+    Review(&'static str),
+    /// Only the tool's own command clears it properly.
+    Command {
+        command: &'static str,
+        reason: &'static str,
+    },
+    /// Safe when Git ignores it.
+    GitIgnored,
+    /// Safe when Git ignores it and the project has a build script or config.
+    BuildOutput,
+    NodeModules,
+    Pods,
 }
 
 const ARTIFACT_SPECS: &[ArtifactSpec] = &[
@@ -129,6 +148,7 @@ const ARTIFACT_SPECS: &[ArtifactSpec] = &[
         subtitle: "Rust build output",
         explanation: "Cargo builds this again automatically. The next build will be slower.",
         proof: has_rust_target_proof,
+        rule: ArtifactRule::Safe("Cargo.toml and Cargo build markers present"),
     },
     ArtifactSpec {
         rel_parts: &["node_modules"],
@@ -137,6 +157,7 @@ const ARTIFACT_SPECS: &[ArtifactSpec] = &[
         subtitle: "JavaScript dependencies",
         explanation: "Installed from your lockfile. If you use pnpm, most of this space may be shared with the pnpm store, so removing it alone may free very little.",
         proof: has_node_modules_proof,
+        rule: ArtifactRule::NodeModules,
     },
     ArtifactSpec {
         rel_parts: &[".venv"],
@@ -145,6 +166,7 @@ const ARTIFACT_SPECS: &[ArtifactSpec] = &[
         subtitle: "Python virtual environment",
         explanation: "Can be recreated from your project's dependencies.",
         proof: has_python_venv_proof,
+        rule: ArtifactRule::Safe("Python virtual environment (pyvenv.cfg present)"),
     },
     ArtifactSpec {
         rel_parts: &["venv"],
@@ -153,6 +175,7 @@ const ARTIFACT_SPECS: &[ArtifactSpec] = &[
         subtitle: "Python virtual environment",
         explanation: "Can be recreated from your project's dependencies.",
         proof: has_python_venv_proof,
+        rule: ArtifactRule::Safe("Python virtual environment (pyvenv.cfg present)"),
     },
     ArtifactSpec {
         rel_parts: &[".next"],
@@ -161,6 +184,7 @@ const ARTIFACT_SPECS: &[ArtifactSpec] = &[
         subtitle: "Next.js build output",
         explanation: "Next.js rebuilds this automatically on the next dev or build run.",
         proof: has_next_proof,
+        rule: ArtifactRule::Safe("Next.js build output; rebuilt automatically"),
     },
     ArtifactSpec {
         rel_parts: &[".turbo"],
@@ -169,6 +193,7 @@ const ARTIFACT_SPECS: &[ArtifactSpec] = &[
         subtitle: "Turborepo cache",
         explanation: "Turborepo regenerates this cache as needed.",
         proof: has_turbo_proof,
+        rule: ArtifactRule::Safe("Turborepo cache; regenerated automatically"),
     },
     ArtifactSpec {
         rel_parts: &[".mastra", "output"],
@@ -177,6 +202,7 @@ const ARTIFACT_SPECS: &[ArtifactSpec] = &[
         subtitle: "Mastra build output",
         explanation: "Mastra regenerates this output on the next build.",
         proof: has_mastra_output_proof,
+        rule: ArtifactRule::Safe("Mastra build output; rebuilt automatically"),
     },
     ArtifactSpec {
         rel_parts: &["dist"],
@@ -185,6 +211,7 @@ const ARTIFACT_SPECS: &[ArtifactSpec] = &[
         subtitle: "Build output",
         explanation: "Build output directory.",
         proof: has_build_output_marker,
+        rule: ArtifactRule::BuildOutput,
     },
     ArtifactSpec {
         rel_parts: &["build"],
@@ -193,6 +220,7 @@ const ARTIFACT_SPECS: &[ArtifactSpec] = &[
         subtitle: "Build output",
         explanation: "Build output directory.",
         proof: has_build_output_marker,
+        rule: ArtifactRule::BuildOutput,
     },
     ArtifactSpec {
         rel_parts: &["out"],
@@ -201,6 +229,188 @@ const ARTIFACT_SPECS: &[ArtifactSpec] = &[
         subtitle: "Build output",
         explanation: "Build output directory.",
         proof: has_build_output_marker,
+        rule: ArtifactRule::BuildOutput,
+    },
+    ArtifactSpec {
+        rel_parts: &[".nuxt"],
+        label: ".nuxt",
+        kind_slug: "build",
+        subtitle: "Nuxt build output",
+        explanation: "Nuxt generates this again on the next dev or build run.",
+        proof: |project, _| {
+            is_real_file(&project.join("package.json"))
+                || has_file_starting(project, "nuxt.config.")
+        },
+        rule: ArtifactRule::Safe("Nuxt build output; rebuilt automatically"),
+    },
+    ArtifactSpec {
+        rel_parts: &[".svelte-kit"],
+        label: ".svelte-kit",
+        kind_slug: "build",
+        subtitle: "SvelteKit build output",
+        explanation: "SvelteKit generates this again on the next dev or build run.",
+        proof: |project, _| {
+            is_real_file(&project.join("package.json"))
+                || has_file_starting(project, "svelte.config.")
+        },
+        rule: ArtifactRule::Safe("SvelteKit build output; rebuilt automatically"),
+    },
+    ArtifactSpec {
+        rel_parts: &[".astro"],
+        label: ".astro",
+        kind_slug: "build",
+        subtitle: "Astro generated files",
+        explanation: "Astro generates this again on the next dev or build run.",
+        proof: has_astro_proof,
+        rule: ArtifactRule::Safe("Astro generated files; rebuilt automatically"),
+    },
+    ArtifactSpec {
+        rel_parts: &[".parcel-cache"],
+        label: ".parcel-cache",
+        kind_slug: "build",
+        subtitle: "Parcel cache",
+        explanation: "Parcel builds this cache again. The next build will be slower.",
+        proof: |project, _| is_real_file(&project.join("package.json")),
+        rule: ArtifactRule::Safe("Parcel cache; regenerated automatically"),
+    },
+    ArtifactSpec {
+        rel_parts: &[".angular", "cache"],
+        label: ".angular/cache",
+        kind_slug: "build",
+        subtitle: "Angular build cache",
+        explanation: "Angular builds this cache again. The next build will be slower.",
+        proof: |project, _| {
+            is_real_file(&project.join("angular.json"))
+                || is_real_file(&project.join("package.json"))
+        },
+        rule: ArtifactRule::Safe("Angular build cache; regenerated automatically"),
+    },
+    // Nx lists its cached builds in a database elsewhere. With only this folder gone, Nx 21
+    // reports a build as restored from the cache without writing any of its files.
+    ArtifactSpec {
+        rel_parts: &[".nx", "cache"],
+        label: ".nx/cache",
+        kind_slug: "build",
+        subtitle: "Nx cache",
+        explanation: "Run this command in the project folder to clear the cache. Do not delete the folder yourself: Nx can then report builds as done without creating their files.",
+        proof: |project, _| is_real_file(&project.join("nx.json")),
+        rule: ArtifactRule::Command {
+            command: "npx nx reset",
+            reason: "Nx keeps a separate record of this cache; run the command in the project folder",
+        },
+    },
+    ArtifactSpec {
+        rel_parts: &["Pods"],
+        label: "Pods",
+        kind_slug: "deps",
+        subtitle: "CocoaPods dependencies",
+        explanation: "Run pod install to download these again.",
+        proof: |project, _| is_real_file(&project.join("Podfile")),
+        rule: ArtifactRule::Pods,
+    },
+    ArtifactSpec {
+        rel_parts: &[".build"],
+        label: ".build",
+        kind_slug: "build",
+        subtitle: "Swift package build output",
+        explanation: "Swift builds this again and downloads the package's dependencies again. The next build will be slower.",
+        proof: |project, _| is_real_file(&project.join("Package.swift")),
+        rule: ArtifactRule::Safe("Swift package build output; rebuilt automatically"),
+    },
+    ArtifactSpec {
+        rel_parts: &[".zig-cache"],
+        label: ".zig-cache",
+        kind_slug: "build",
+        subtitle: "Zig build cache",
+        explanation: "Zig builds this cache again. The next build will be slower.",
+        proof: |project, _| is_real_file(&project.join("build.zig")),
+        rule: ArtifactRule::Safe("Zig build cache; regenerated automatically"),
+    },
+    ArtifactSpec {
+        rel_parts: &["zig-out"],
+        label: "zig-out",
+        kind_slug: "build",
+        subtitle: "Zig build output",
+        explanation: "Zig creates this again on the next build.",
+        proof: |project, _| is_real_file(&project.join("build.zig")),
+        rule: ArtifactRule::GitIgnored,
+    },
+    ArtifactSpec {
+        rel_parts: &["obj"],
+        label: "obj",
+        kind_slug: "build",
+        subtitle: ".NET intermediate files",
+        explanation: ".NET creates this again on the next restore or build.",
+        proof: has_dotnet_obj_proof,
+        rule: ArtifactRule::GitIgnored,
+    },
+    // `bin` is where a .NET app runs from, so it can hold databases and files the app wrote.
+    ArtifactSpec {
+        rel_parts: &["bin"],
+        label: "bin",
+        kind_slug: "build",
+        subtitle: ".NET build output",
+        explanation: ".NET builds this again, but an app run from here may have saved its own files in it, such as a database. Check before removing it.",
+        proof: |project, bin| has_dotnet_project(project) && has_dotnet_configuration(bin),
+        rule: ArtifactRule::Review("May hold files saved by the app itself"),
+    },
+    ArtifactSpec {
+        rel_parts: &[".tox"],
+        label: ".tox",
+        kind_slug: "build",
+        subtitle: "tox environments",
+        explanation: "tox creates these environments again on the next run.",
+        proof: |project, _| {
+            ["tox.ini", "tox.toml", "pyproject.toml", "setup.cfg"]
+                .iter()
+                .any(|name| is_real_file(&project.join(name)))
+        },
+        rule: ArtifactRule::Safe("tox environments; recreated automatically"),
+    },
+    ArtifactSpec {
+        rel_parts: &[".nox"],
+        label: ".nox",
+        kind_slug: "build",
+        subtitle: "Nox environments",
+        explanation: "Nox creates these environments again on the next run.",
+        proof: |project, _| is_real_file(&project.join("noxfile.py")),
+        rule: ArtifactRule::Safe("Nox environments; recreated automatically"),
+    },
+    ArtifactSpec {
+        rel_parts: &[".pytest_cache"],
+        label: ".pytest_cache",
+        kind_slug: "build",
+        subtitle: "pytest cache",
+        explanation: "pytest creates this cache again on the next run.",
+        proof: has_cache_tag,
+        rule: ArtifactRule::Safe("pytest cache; regenerated automatically"),
+    },
+    ArtifactSpec {
+        rel_parts: &[".mypy_cache"],
+        label: ".mypy_cache",
+        kind_slug: "build",
+        subtitle: "mypy cache",
+        explanation: "mypy creates this cache again on the next run.",
+        proof: has_cache_tag,
+        rule: ArtifactRule::Safe("mypy cache; regenerated automatically"),
+    },
+    ArtifactSpec {
+        rel_parts: &[".ruff_cache"],
+        label: ".ruff_cache",
+        kind_slug: "build",
+        subtitle: "Ruff cache",
+        explanation: "Ruff creates this cache again on the next run.",
+        proof: has_cache_tag,
+        rule: ArtifactRule::Safe("Ruff cache; regenerated automatically"),
+    },
+    ArtifactSpec {
+        rel_parts: &["_build"],
+        label: "_build",
+        kind_slug: "build",
+        subtitle: "Elixir build output",
+        explanation: "Mix builds this again on the next compile.",
+        proof: has_mix_build_proof,
+        rule: ArtifactRule::Safe("Elixir build output; rebuilt automatically"),
     },
 ];
 
@@ -211,6 +421,7 @@ pub(super) struct ArtifactEvaluation {
     pub(super) explanation: String,
     pub(super) safety: DevSafety,
     pub(super) in_use: bool,
+    pub(super) command: Option<&'static str>,
     pub(super) project_dir: PathBuf,
     pub(super) reasons: Vec<String>,
 }
@@ -488,7 +699,7 @@ impl Walker<'_> {
                 explanation: eval.explanation,
                 path: Some(path_str),
                 safety: eval.safety,
-                command: None,
+                command: eval.command.map(str::to_owned),
                 allocated_bytes: scan::stored_size(&artifact_path),
                 reclaimable,
                 modified: modified_secs(&artifact_path),
@@ -773,12 +984,10 @@ fn evaluate_artifact_spec(
     home_key: Option<&Path>,
 ) -> ArtifactEvaluation {
     let mut in_use = false;
-    let (safety, explanation, reasons) = match spec.label {
-        "node_modules" => {
+    let (safety, explanation, reasons) = match &spec.rule {
+        ArtifactRule::NodeModules => {
             let lockfile = find_js_lockfile(project_dir, home_key);
-            let recently_modified = modified_secs(artifact_path)
-                .is_some_and(|m| env.now_secs.saturating_sub(m) < NODE_MODULES_IN_USE_SECS);
-            if recently_modified {
+            if just_installed(artifact_path, env) {
                 in_use = true;
                 let mut reasons = vec!["Modified within the last minute; may be in use".into()];
                 if lockfile.is_some() {
@@ -805,7 +1014,7 @@ fn evaluate_artifact_spec(
                 )
             }
         }
-        "dist" | "build" | "out" => {
+        ArtifactRule::BuildOutput => {
             let git_ignored = is_git_ignored(project_dir, spec.label);
             let has_build = has_build_script_or_config(project_dir);
             if git_ignored && has_build {
@@ -832,35 +1041,68 @@ fn evaluate_artifact_spec(
                 (DevSafety::Review, explanation, reasons)
             }
         }
-        "target" => (
+        ArtifactRule::Pods => {
+            let has_lockfile = is_real_file(&project_dir.join("Podfile.lock"));
+            if just_installed(artifact_path, env) {
+                in_use = true;
+                (
+                    DevSafety::InUse,
+                    "This Pods folder was modified within the last minute and may currently be installing or in use.".into(),
+                    vec!["Modified within the last minute; may be in use".into()],
+                )
+            } else if !has_lockfile {
+                (
+                    DevSafety::Review,
+                    "There is no Podfile.lock, so installing again may give you different versions.".into(),
+                    vec!["No Podfile.lock found".into()],
+                )
+            } else if !is_git_ignored(project_dir, spec.label) {
+                (
+                    DevSafety::Review,
+                    "Git does not ignore this folder. Some projects keep Pods in Git on purpose, and it may hold your own changes.".into(),
+                    vec!["Not ignored by Git".into()],
+                )
+            } else {
+                (
+                    DevSafety::Safe,
+                    spec.explanation.into(),
+                    vec![
+                        "Podfile.lock present; can be reinstalled".into(),
+                        "Ignored by Git".into(),
+                    ],
+                )
+            }
+        }
+        ArtifactRule::GitIgnored => {
+            if is_git_ignored(project_dir, spec.label) {
+                (
+                    DevSafety::Safe,
+                    spec.explanation.into(),
+                    vec!["Ignored by Git".into()],
+                )
+            } else {
+                (
+                    DevSafety::Review,
+                    "Git does not ignore this folder, so it may hold files you want to keep."
+                        .into(),
+                    vec!["Not ignored by Git".into()],
+                )
+            }
+        }
+        ArtifactRule::Safe(reason) => (
             DevSafety::Safe,
             spec.explanation.into(),
-            vec!["Cargo.toml and Cargo build markers present".into()],
+            vec![(*reason).into()],
         ),
-        ".venv" | "venv" => (
-            DevSafety::Safe,
-            spec.explanation.into(),
-            vec!["Python virtual environment (pyvenv.cfg present)".into()],
-        ),
-        ".next" => (
-            DevSafety::Safe,
-            spec.explanation.into(),
-            vec!["Next.js build output; rebuilt automatically".into()],
-        ),
-        ".turbo" => (
-            DevSafety::Safe,
-            spec.explanation.into(),
-            vec!["Turborepo cache; regenerated automatically".into()],
-        ),
-        ".mastra/output" => (
-            DevSafety::Safe,
-            spec.explanation.into(),
-            vec!["Mastra build output; rebuilt automatically".into()],
-        ),
-        _ => (
+        ArtifactRule::Review(reason) => (
             DevSafety::Review,
             spec.explanation.into(),
-            vec!["Project artifact".into()],
+            vec![(*reason).into()],
+        ),
+        ArtifactRule::Command { reason, .. } => (
+            DevSafety::Command,
+            spec.explanation.into(),
+            vec![(*reason).into()],
         ),
     };
 
@@ -871,6 +1113,10 @@ fn evaluate_artifact_spec(
         explanation,
         safety,
         in_use,
+        command: match spec.rule {
+            ArtifactRule::Command { command, .. } => Some(command),
+            _ => None,
+        },
         project_dir: project_dir.to_path_buf(),
         reasons,
     }
@@ -1710,16 +1956,24 @@ fn has_build_output_marker(project_dir: &Path, _artifact_dir: &Path) -> bool {
             return true;
         }
     }
-    let Ok(entries) = fs::read_dir(project_dir) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        entry.file_type().is_ok_and(|ft| ft.is_file())
-            && entry.file_name().to_str().is_some_and(|name| {
-                PROJECT_MARKER_PREFIXES
-                    .iter()
-                    .any(|prefix| name.starts_with(prefix))
-            })
+    has_file_named(project_dir, |name| {
+        PROJECT_MARKER_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+    })
+}
+
+fn has_file_starting(dir: &Path, prefix: &str) -> bool {
+    has_file_named(dir, |name| name.starts_with(prefix))
+}
+
+/// Whether `dir` directly holds a regular file whose name matches.
+fn has_file_named(dir: &Path, matches: impl Fn(&str) -> bool) -> bool {
+    fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry.file_type().is_ok_and(|ft| ft.is_file())
+                && entry.file_name().to_str().is_some_and(&matches)
+        })
     })
 }
 
@@ -1789,6 +2043,49 @@ fn has_turbo_proof(project_dir: &Path, _artifact_dir: &Path) -> bool {
 
 fn has_mastra_output_proof(project_dir: &Path, _artifact_dir: &Path) -> bool {
     is_real_file(&project_dir.join("package.json"))
+}
+
+/// Astronomer's Airflow CLI, also called Astro, keeps its settings in `.astro/config.yaml`.
+fn has_astro_proof(project_dir: &Path, artifact_dir: &Path) -> bool {
+    has_file_starting(project_dir, "astro.config.")
+        && fs::symlink_metadata(artifact_dir.join("config.yaml")).is_err()
+}
+
+fn has_dotnet_project(project_dir: &Path) -> bool {
+    has_file_named(project_dir, |name| {
+        [".csproj", ".fsproj", ".vbproj"]
+            .iter()
+            .any(|extension| name.ends_with(extension))
+    })
+}
+
+/// `bin` and `obj` are common names, so look for what a .NET build puts in them.
+fn has_dotnet_configuration(dir: &Path) -> bool {
+    is_real_dir(&dir.join("Debug")) || is_real_dir(&dir.join("Release"))
+}
+
+fn has_dotnet_obj_proof(project_dir: &Path, obj_dir: &Path) -> bool {
+    has_dotnet_project(project_dir)
+        && (is_real_file(&obj_dir.join("project.assets.json")) || has_dotnet_configuration(obj_dir))
+}
+
+fn has_cache_tag(_project_dir: &Path, cache_dir: &Path) -> bool {
+    is_real_file(&cache_dir.join("CACHEDIR.TAG"))
+}
+
+/// Mix builds into `_build/<environment>/lib`.
+fn has_mix_build_proof(project_dir: &Path, build_dir: &Path) -> bool {
+    is_real_file(&project_dir.join("mix.exs"))
+        && fs::read_dir(build_dir).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| is_real_dir(&entry.path()) && is_real_dir(&entry.path().join("lib")))
+        })
+}
+
+/// Whether a package manager changed this folder in the last minute.
+fn just_installed(dir: &Path, env: &DevEnv) -> bool {
+    modified_secs(dir).is_some_and(|m| env.now_secs.saturating_sub(m) < INSTALL_IN_USE_SECS)
 }
 
 /// Walk path segments step-by-step ensuring no segment is a symlink and the final path is a directory.
@@ -1979,6 +2276,199 @@ mod tests {
                 .any(|r| r == "Not ignored by Git")
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn write_all(root: &Path, files: &[&str]) {
+        for file in files {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+    }
+
+    fn scan(root: &Path) -> Vec<DevItem> {
+        detect_projects(
+            &test_env(root.to_path_buf()),
+            &DevScanConfig::default(),
+            &|| false,
+        )
+    }
+
+    /// The scan's verdict for a folder, checked against what `explain` says about it.
+    fn verdict(items: &[DevItem], root: &Path, rel: &str) -> Option<DevSafety> {
+        let path: PathBuf = root.join(rel).components().collect();
+        let scanned = items
+            .iter()
+            .find(|item| item.path.as_deref() == path.to_str())
+            .map(|item| (item.safety, item.command.clone()));
+        let explained = evaluate_artifact_path(&path, &test_env(root.to_path_buf()))
+            .map(|eval| (eval.safety, eval.command.map(str::to_owned)));
+        assert_eq!(scanned, explained, "{rel}");
+        assert_eq!(scanned.is_some(), artifact_proof_holds(&path), "{rel}");
+        scanned.map(|(safety, _)| safety)
+    }
+
+    #[test]
+    fn finds_build_folders_by_their_project_files() {
+        let root = make_temp_dir("frameworks");
+        write_all(
+            &root,
+            &[
+                "nuxt/nuxt.config.ts",
+                "nuxt/.nuxt/nuxt.d.ts",
+                "svelte/package.json",
+                "svelte/.svelte-kit/tsconfig.json",
+                "astro/astro.config.mjs",
+                "astro/.astro/types.d.ts",
+                "parcel/package.json",
+                "parcel/.parcel-cache/data.mdb",
+                "angular/angular.json",
+                "angular/.angular/cache/x",
+                "swift/Package.swift",
+                "swift/.build/workspace-state.json",
+                "zig/build.zig",
+                "zig/.zig-cache/x",
+                "py/tox.ini",
+                "py/.tox/x",
+                "py/noxfile.py",
+                "py/.nox/x",
+                "py/.pytest_cache/CACHEDIR.TAG",
+                "py/.mypy_cache/CACHEDIR.TAG",
+                "py/.ruff_cache/CACHEDIR.TAG",
+                "elixir/mix.exs",
+                "elixir/_build/dev/lib/app/x",
+                // The same names without the project or contents that identify them.
+                "other/.nuxt/x",
+                "other/.svelte-kit/x",
+                "other/.parcel-cache/x",
+                "other/.angular/cache/x",
+                "other/.nx/cache/x",
+                "other/.build/x",
+                "other/.zig-cache/x",
+                "other/zig-out/x",
+                "other/Pods/x",
+                "other/.tox/x",
+                "other/.nox/x",
+                "other/.mypy_cache/x",
+                "other/_build/dev/lib/x",
+                "sphinx/mix.exs",
+                "sphinx/_build/html/index.html",
+            ],
+        );
+        let items = scan(&root);
+        let safe = [
+            "nuxt/.nuxt",
+            "svelte/.svelte-kit",
+            "astro/.astro",
+            "parcel/.parcel-cache",
+            "angular/.angular/cache",
+            "swift/.build",
+            "zig/.zig-cache",
+            "py/.tox",
+            "py/.nox",
+            "py/.pytest_cache",
+            "py/.mypy_cache",
+            "py/.ruff_cache",
+            "elixir/_build",
+        ];
+        for rel in safe {
+            assert_eq!(verdict(&items, &root, rel), Some(DevSafety::Safe), "{rel}");
+        }
+        assert_eq!(items.len(), safe.len());
+        for rel in ["other/.build", "other/_build", "sphinx/_build"] {
+            assert_eq!(verdict(&items, &root, rel), None, "{rel}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn leaves_astronomer_settings_alone() {
+        let root = make_temp_dir("astronomer");
+        write_all(
+            &root,
+            &[
+                "airflow/package.json",
+                "airflow/.astro/config.yaml",
+                "both/astro.config.mjs",
+                "both/.astro/config.yaml",
+            ],
+        );
+        let items = scan(&root);
+        assert_eq!(verdict(&items, &root, "airflow/.astro"), None);
+        assert_eq!(verdict(&items, &root, "both/.astro"), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nx_cache_is_only_cleared_by_nx() {
+        let root = make_temp_dir("nx");
+        write_all(&root, &["app/nx.json", "app/.nx/cache/run.json"]);
+        let items = scan(&root);
+        assert_eq!(
+            verdict(&items, &root, "app/.nx/cache"),
+            Some(DevSafety::Command)
+        );
+        assert_eq!(items[0].command.as_deref(), Some("npx nx reset"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn git_decides_for_folders_that_may_hold_kept_files() {
+        let root = make_temp_dir("ignored");
+        for project in ["ignored", "kept"] {
+            write_all(
+                &root.join(project),
+                &[
+                    "App.csproj",
+                    "obj/project.assets.json",
+                    "bin/Debug/net9.0/App.dll",
+                    "build.zig",
+                    "zig-out/bin/app",
+                    "Podfile",
+                    "Podfile.lock",
+                    "Pods/Manifest.lock",
+                ],
+            );
+            run_git(&root.join(project), &["init", "-b", "main"]);
+        }
+        fs::write(
+            root.join("ignored/.gitignore"),
+            "obj/\nbin/\nzig-out/\nPods/\n",
+        )
+        .unwrap();
+        // Ignored, but with nothing to pin the versions.
+        write_all(&root, &["ignored/ios/Podfile", "ignored/ios/Pods/x"]);
+        // A script folder and a folder of 3D models beside a .NET project.
+        write_all(
+            &root,
+            &["game/Game.csproj", "game/bin/run.sh", "game/obj/tree.obj"],
+        );
+
+        let items = scan(&root);
+        for name in ["obj", "zig-out", "Pods"] {
+            let ignored = verdict(&items, &root, &format!("ignored/{name}"));
+            assert_eq!(ignored, Some(DevSafety::Safe), "{name}");
+            let kept = verdict(&items, &root, &format!("kept/{name}"));
+            assert_eq!(kept, Some(DevSafety::Review), "{name}");
+        }
+        for rel in ["ignored/bin", "kept/bin", "ignored/ios/Pods"] {
+            assert_eq!(
+                verdict(&items, &root, rel),
+                Some(DevSafety::Review),
+                "{rel}"
+            );
+        }
+        assert_eq!(verdict(&items, &root, "game/bin"), None);
+        assert_eq!(verdict(&items, &root, "game/obj"), None);
+
+        // One committed file is enough to need a look.
+        run_git(&root.join("ignored"), &["add", "-f", "obj"]);
+        let items = scan(&root);
+        assert_eq!(
+            verdict(&items, &root, "ignored/obj"),
+            Some(DevSafety::Review)
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
