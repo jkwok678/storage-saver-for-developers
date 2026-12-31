@@ -266,6 +266,7 @@ mod trash_flow {
         test.cx.run_until_parked();
         assert!(test.trashed().is_empty(), "asking is not moving");
         assert!(!test.on_card(1, "confirm"), "only one card asks");
+        assert!(test.on_card(0, "reminder"));
 
         test.click_card(0, "confirm", 1);
         test.cx.run_until_parked();

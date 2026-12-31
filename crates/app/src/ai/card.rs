@@ -12,6 +12,7 @@ use storage_saver_core::scan::TrashOutcome;
 
 use super::style::{RED, filled};
 use super::trash::{CardId, Trash};
+use crate::disclaimer;
 use crate::format::format_bytes;
 use crate::icons::AppIcon;
 use crate::paths::Os;
@@ -268,8 +269,8 @@ fn prompt(id: CardId, trash: &Entity<Trash>, cx: &App) -> impl IntoElement + use
         .role(Role::Group)
         .aria_label(format!("Move {} to {name}?", id.path))
         .flex()
-        .items_center()
-        .gap(px(6.0))
+        .flex_col()
+        .gap(px(4.0))
         .px(px(6.0))
         .py(px(4.0))
         .rounded(px(6.0))
@@ -278,15 +279,31 @@ fn prompt(id: CardId, trash: &Entity<Trash>, cx: &App) -> impl IntoElement + use
         .bg(rgb(background))
         .child(
             div()
-                .flex_1()
-                .min_w_0()
-                .text_size(px(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(palette(cx).delete))
-                .child(format!("Move to {name}?")),
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette(cx).delete))
+                        .child(format!("Move to {name}?")),
+                )
+                .child(confirm)
+                .child(cancel),
         )
-        .child(confirm)
-        .child(cancel)
+        .child(
+            div()
+                .id("reminder")
+                .test_support()
+                .role(Role::Paragraph)
+                .aria_label(disclaimer::REMINDER)
+                .text_size(px(11.0))
+                .text_color(cx.theme().muted_foreground)
+                .child(disclaimer::REMINDER),
+        )
 }
 
 /// What became of a moved item. `outcome` is unknown for one that went along with its folder.
