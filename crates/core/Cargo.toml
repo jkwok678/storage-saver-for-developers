@@ -1,6 +1,6 @@
 [package]
 name = "storage-saver-core"
-version = "0.2.0"
+version = "0.3.0"
 description = "Disk scanning, developer cleanup, Trash, and AI advisor logic, independent of any UI"
 edition = "2024"
 license = "Apache-2.0"

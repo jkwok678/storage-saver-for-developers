@@ -1,6 +1,6 @@
 [package]
 name = "storage-saver-cli"
-version = "0.2.0"
+version = "0.3.0"
 description = "Strictly read-only CLI for inspecting developer disk usage and cleanup safety"
 edition = "2024"
 license = "Apache-2.0"
